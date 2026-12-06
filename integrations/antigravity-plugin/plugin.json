@@ -1,0 +1,14 @@
+{
+  "name": "gemini-app",
+  "displayName": "Gemini App Quota Bridge",
+  "version": "1.1.0",
+  "description": "Zero-tab browser bridge (v2.12.0) connecting Antigravity to your signed-in Gemini Web App subscription: native /skills cloud sync, memory consolidation, primary-source deep research, NotebookLM RAG, dual-brain review, and cloud scheduled tasks.",
+  "author": {
+    "name": "nariahlamb"
+  },
+  "suggestedPrompts": [
+    "Run a Gemini App bridge health check (daemon, browser extension, quota, and synced Native Skills).",
+    "Use Gemini App (agy-evidence-scout) to research this topic from primary sources and save the report to disk.",
+    "Distill and deduplicate workspace memory using Gemini App (agy-memory-distiller) in a zero-residue temporary chat."
+  ]
+}
