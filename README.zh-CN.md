@@ -8,7 +8,7 @@
 
 [English](README.md) | 简体中文
 
-一个**零标签页、最小权限的 Gemini Web App MCP 桥接器 + Antigravity (AGY) 开箱即用插件**。让本地 AI 编程助手（Antigravity / Claude Code / Codex / Cursor / Windsurf 等）直接复用你日常浏览器已登录的 **Gemini Web 订阅额度**（`https://gemini.google.com/app`）——**无需 API Key、无需抓包拷贝 Cookie、无需开启 CDP 调试端口、零弹窗、零抢焦点**，并原生支持 **Gemini 4 `/skills` 云端技能管理** 与 **一键多账号切换（`onboard`）**。
+一个**零标签页、最小权限的 Gemini Web App MCP 桥接器 + Antigravity (AGY) 开箱即用插件**。让本地 AI 编程助手（Antigravity / Claude Code / Codex / Cursor / Windsurf 等）直接复用你日常浏览器已登录的 **Gemini Web 订阅额度**（`https://gemini.google.com/app`）——**无需 API Key、无需抓包拷贝 Cookie、无需开启 CDP 调试端口、零弹窗、零抢焦点**，并原生支持 **Gemini 4 `/skills` 云端技能管理** 与 **一键换号联通（`npm run onboard`）**。
 
 > **免责声明**：本项目为非官方社区开源工具，与 Google 无关。它通过复用你本机已登录的浏览器会话与非公开 Web 接口运行，Google 随时可能变更协议或触发风控。仅供个人本地开发与研究使用，严禁用于批量爬取或绕过登录、CAPTCHA、配额限制。
 
@@ -16,16 +16,16 @@
 
 ## 核心特性（v2.12.0）
 
-- **默认全程零标签页**：常规对话、文件/目录上传（≤64KB 文本自动内联）、`create_image` 生图（传 `downloadImagesDir` 落盘原图）、`gemini_get_conversation`、`gemini_list_notebooks`（挂载 NotebookLM）、`gemini_gems` / `gemini_list_gems`、`gemini_tasks`（云端定时任务）、`gemini_usage` 与 `gemini_status` 全部在 Chrome/Vivaldi/Edge MV3 Service Worker 内直连执行，不打开也不切换浏览器标签页。
-- **Gemini 4 Native `/skills` 零标签页全生命周期管理（v2.12 新增）**：适配 2026-12 Gemini 4 Web 将自定义 Gems 升级为原生 Managed Skills（`/skills`）的新协议，内置纯 JS PKZIP + CRC-32 打包、Scotty `agent_skills` 上传及 `list / get / create / update / upsert / enable / disable / delete` 全套管理；支持按名称或短 slug（如 `gemId: "agy-code-auditor"`）自动解析并首轮安全挂载，默认以 **`enabled: false`** 托管云端，**零污染日常网页聊天，绝不触碰全局 Saved Info**。
-- **零残留临时会话与高韧性长任务**：一次性 `gemini_ask` 默认启用原生临时对话标记 + 持久化 `CleanupQueue` 自动删远端记录；默认 Carbon 高思考（420s 超时）、Neon 默认 300s 超时；兼容旧版 `feature: "deep_research"` 自动透明路由至零标签页原生搜索推理；`gemini_usage` 内置冷启动瞬态网络失败单次自动重试；支持 `Carbon` + `Neon` 无锁并发、135s 同步软转异步及 `GEMINI_AUTH_USER_POOL=0,1` 多号负载均衡。
-- **开箱即用 Antigravity 插件与跨平台 CLI（`integrations/antigravity-plugin`）**：内置 5 个打磨好的通用云端副脑（记忆蒸馏、一手信源考据、左右脑异构代码审计、长文去 AI 味盲审、NotebookLM 设定集连续性核查），提供 `health`、`onboard`（换 Google 号一键清缓存 + 验配额 + 同步 5 Skills）、`sync-gems`、`reload`、`redact-check`（外发前本地敏感凭据扫描）一站式运维命令。
+- **全程后台真静默（零标签页）**：日常对话、传文件/目录（≤64KB 文本自动内联）、`create_image` 生图落盘（传 `downloadImagesDir` 保存原图）、挂载 NotebookLM、查配额与用量等全部在浏览器 MV3 扩展后台直连完成——不弹新窗口、不切标签页、不抢你敲代码的输入焦点。
+- **原生适配 Gemini 4 `/skills` 云端技能**：支持零弹窗完成云端 Skills 的打包上传与增删改查。内置的 5 个辅助技能默认以 `enabled: false` 托管在云端，只有客户端点名调用（如传入 `gemId: "agy-code-auditor"`）时才临时挂载，**零污染日常网页聊天，绝不乱改你的全局 Saved Info**。
+- **用完即焚，侧边栏干干净净**：一次性调用默认走临时会话 + 持久化清理队列自动删远端记录。针对深度推理默认给足长超时——`Carbon`（网页版 **Code & complex / 高阶复杂推理**，420s 超时）、`Neon`（网页版 **Pro / Deeper analysis**，支持直接传 `"Pro"`，300s 超时）、`Hydrogen`（网页版 **Fast / Everyday help**，支持直接传 `"Fast"`）；支持双模型无锁并发、135s 超时平滑转异步轮询，以及 `GEMINI_AUTH_USER_POOL=0,1` 多账号池分流。
+- **Antigravity 开箱即用 + 一键换号运维**：内置 5 个调教好的云端副脑（代码交叉二审、一手资料考据、长文去 AI 味、项目记忆提炼、NotebookLM 长文档核查）。浏览器换了 Google 账号后，在仓库目录跑一行 `npm run onboard` 就能自动清旧缓存、拉起守护进程、验配额并重新同步好全部技能。
 
 ```mermaid
 flowchart LR
   A["AI Agent (Antigravity / Claude Code / Cursor / Codex)"] -->|"stdio (--connect)"| B["本地守护进程 (127.0.0.1:17321)"]
   B <-->|"本机 WS + 双向 HMAC-SHA256"| C["Chrome / Vivaldi MV3 Service Worker (零标签页)"]
-  C <-->|"StreamGenerate / Scotty / batchexecute"| D["gemini.google.com (/app & /skills)"]
+  C <-->|"同源会话直连"| D["gemini.google.com (/app & /skills)"]
 ```
 
 ---
@@ -33,8 +33,8 @@ flowchart LR
 ## 环境要求
 
 - **Node.js `>= 20`**
-- **Python `>= 3.10`**（仅使用 Antigravity 插件运维 CLI 时需要）
-- **Chrome / Vivaldi / Edge / Brave**（Chromium 116+），且已在其中登录 `https://gemini.google.com/app`（无需保持打开 Gemini 标签页，只需浏览器进程运行）
+- **Python `>= 3.10`**（仅运行 `npm run onboard` / `sync-skills` / `health` 等运维命令时需要）
+- **Chrome / Vivaldi / Edge / Brave**（Chromium 116+），且已在其中登录 `https://gemini.google.com/app`（只需浏览器保持打开，不需要一直开着 Gemini 标签页）
 
 ---
 
@@ -51,7 +51,7 @@ npm run build
 
 ### 2. 一键配对（二选一）
 
-- **Antigravity (AGY) 用户（推荐，自动配对 + 安装插件 + 写入本机 `mcp_config.json`）**：
+- **Antigravity (AGY) 用户（推荐：自动配对 + 安装插件 + 写入本机 `mcp_config.json`）**：
   ```bash
   npm run setup:agy
   ```
@@ -66,20 +66,27 @@ npm run build
 
 1. 打开已登录 Gemini 的 Chrome / Vivaldi / Edge，进入 `chrome://extensions`（Vivaldi 为 `vivaldi://extensions`）。
 2. 开启右上角 **开发者模式**。
-3. 点击 **加载已解压的扩展程序**，选择本项目的 `extension/` 目录（AGY 用户可运行 `python ~/.gemini/config/plugins/gemini-app/cli.py copy-ext-path` 一键复制路径）。
-4. 扩展自动完成配对并显示 **已连接 / Connected**。
+3. 点击 **加载已解压的扩展程序**，选择本项目的 `extension/` 目录。
+4. **时序说明**：此时本地守护进程尚未启动，点开扩展图标如果显示 **未连接 / Disconnected（待命）属完全正常现象**。继续执行下一步 `npm run onboard`（或在 MCP 客户端里启动连接，由 `--connect` 自动拉起 `127.0.0.1:17321` 守护进程）后，扩展会在约 1 秒内自动变为 **已连接 / Connected**。
 
-### 4. 一键同步 5 大云端副脑（可选，AGY / 多号切换神器）
+### 4. 一键联通并同步 5 大云端副脑（全客户端 / 跨平台通用）
+
+无论你用的是 Antigravity 还是 Claude Code / Cursor，无论 Windows CMD、PowerShell、macOS 还是 Linux，直接在仓库目录执行：
 
 ```bash
-# 首次连通或日后更换 Google 账号时执行：清旧 XSRF 缓存 + 验配额 + 幂等同步 5 个 Native Skills
-python ~/.gemini/config/plugins/gemini-app/cli.py onboard
+# 首次联通，或日后浏览器更换 Google 账号时执行：
+# 自动拉起守护进程 + 清旧登录缓存 + 验配额 + 幂等同步 5 个云端 Skills
+npm run onboard
 
-# 同浏览器多号切换（如切换至 /u/1 并设为默认槽位）
-python ~/.gemini/config/plugins/gemini-app/cli.py onboard --auth-user 1 --set-default
+# 如果同浏览器登录了多个 Google 号，切换到第 2 个号（/u/1）并设为默认槽位：
+npm run onboard -- --auth-user 1 --set-default
 ```
 
+> 常用速查：`npm run health`（一键体检）、`npm run sync-skills`（仅同步技能清单）。
+
 ### 5. 注册到通用 MCP 客户端（非 AGY 用户）
+
+> **Windows 用户注意**：在 JSON 配置文件中填写绝对路径时，请统一使用 **正斜杠**（例如 `"E:/github/gemini-app-bridge/dist/index.js"`）或 **双反斜杠 `\\`**，切勿使用单反斜杠 `\`，否则客户端会因 JSON 解析失败亮红灯。
 
 **Claude Code CLI**：
 ```bash
@@ -92,7 +99,7 @@ claude mcp add gemini-app -e GEMINI_DRIVER=extension -- node /abs/path/to/gemini
   "mcpServers": {
     "gemini-app": {
       "command": "node",
-      "args": ["/abs/path/to/gemini-app-bridge/dist/index.js", "--connect"],
+      "args": ["E:/github/gemini-app-bridge/dist/index.js", "--connect"],
       "env": {
         "GEMINI_DRIVER": "extension"
       }
@@ -109,26 +116,34 @@ args = ["/abs/path/to/gemini-app-bridge/dist/index.js", "--connect"]
 env = { GEMINI_DRIVER = "extension" }
 ```
 
+### 6. 日常怎么调？（自然语言直接喊）
+
+配好之后不用记底层 19 个工具名，直接在 Antigravity / Claude Code / Cursor 输入框里用人话点名即可：
+
+- **交叉审代码**：「调 `gemini-app` 挂上 `agy-code-auditor`，帮我二审一下当前未提交的 diff 有没有并发或安全漏洞」
+- **查外部一手资料**：「让 `gemini-app` 用 `agy-evidence-scout` 搜一下 XXX 库最新的破坏性更新，带官方链接回来」
+- **连知识库核查**：「列出我的 NotebookLM 笔记本，挑《项目架构规范》那本检查下刚才写的接口有没有冲突」
+
 ---
 
 ## 内置 5 大云端 Native Skills（默认 `enabled: false`，按需挂载）
 
-通过 `cli.py sync-gems` 或 `cli.py onboard` 幂等同步到你的 Gemini `/skills` 云端，发起 `gemini_ask` 时直接传短 slug 即可激活：
+通过 `npm run onboard` 或 `npm run sync-skills` 幂等同步到你的 Gemini `/skills` 云端，发起 `gemini_ask` 时直接传短 slug 即可临时激活：
 
-| `gemId`（短 slug） | 推荐模型 | 典型用途 |
+| `gemId`（短 slug） | 推荐模型（对应网页端） | 典型用途 |
 | --- | --- | --- |
-| `agy-memory-distiller` | `Carbon` | 工作区长期记忆（`MEMORY.md` / `LEARNINGS.md`）去重蒸馏 |
-| `agy-evidence-scout` | `Neon` | 外网一手源深水考据（GitHub / 论文 / 官方博客，带直链与冲突栏） |
-| `agy-code-auditor` | `Carbon` | 左右脑异构代码与安全二审（输出 P0/P1/P2 + Gate Verdict） |
-| `agy-prose-critic` | `Carbon` | 技术文章与长文去 AI 味毒舌盲审（只报原句病症，不代写） |
-| `agy-continuity-checker` | `Carbon` | 配合 NotebookLM（`notebookIds`）做超长设定集/文档一致性核查 |
+| `agy-memory-distiller` | `Carbon`（高阶复杂推理） | 工作区长期记忆（`MEMORY.md` / `LEARNINGS.md`）去重提炼 |
+| `agy-evidence-scout` | `Neon`（Pro / 深度分析） | 外部一手资料调研（GitHub / 论文 / 官方博客，带直链与冲突栏） |
+| `agy-code-auditor` | `Carbon`（高阶复杂推理） | 独立代码与安全交叉二审（输出 P0/P1/P2 + Gate Verdict） |
+| `agy-prose-critic` | `Carbon`（高阶复杂推理） | 技术文章与长文去 AI 味审稿（只报原句病症，不代写） |
+| `agy-continuity-checker` | `Carbon`（高阶复杂推理） | 配合 NotebookLM（`notebookIds`）核查大型项目文档、架构规范或长篇设定集的前后冲突 |
 
 ---
 
 ## 全部 19 个 MCP 工具
 
 - **核心**：`gemini_ask`、`gemini_poll`（支持单 `jobId` 与批量 `jobIds`）、`gemini_sessions`、`gemini_status`、`gemini_usage`、`gemini_wait_for_ready`
-- **Native Skills / 知识库 / 云端定时**：`gemini_gems`（v2.12 新增，零标签页 `/skills` CRUD + 开关）、`gemini_list_gems`、`gemini_list_notebooks`（配合 `notebookIds`）、`gemini_tasks`（Scheduled Actions）
+- **Native Skills / 知识库 / 云端定时**：`gemini_gems`（v2.12 新增，零标签页 `/skills` CRUD 与开关，底层通过纯 JS PKZIP + CRC-32 与 Scotty `agent_skills` 上传）、`gemini_list_gems`、`gemini_list_notebooks`（配合 `notebookIds`）、`gemini_tasks`（Scheduled Actions）
 - **会话与模型**：`gemini_list_conversations`、`gemini_get_conversation`、`gemini_open_conversation`、`gemini_new_chat`、`gemini_list_models`、`gemini_select_model`
 - **DOM / 兼容**：`gemini_send_message`、`gemini_stop_generation`、`gemini_screenshot`（仅 Playwright/CDP 模式）
 
@@ -159,5 +174,5 @@ npm test           # 全量单测 + 扩展 E2E + Playwright 集成测试（105 �
 
 ## 致谢与开源协议
 
-- 本项目底层 MCP 引擎与 MV3 桥接基础源自开源项目 [Xhhemoing/gemini-app-mcp](https://github.com/Xhhemoing/gemini-app-mcp)（MIT License），在此基础上升级至 `v2.12.0`（适配 Gemini 4 Native `/skills` 零标签页全套管理、多号一键 `onboard`、冷启动重试、Antigravity 插件生态与跨平台运维工具链）。
+- 本项目底层 MCP 引擎与 MV3 桥接基础源自开源项目 [Xhhemoing/gemini-app-mcp](https://github.com/Xhhemoing/gemini-app-mcp)（MIT License），在此基础上升级至 `v2.12.0`（适配 Gemini 4 Native `/skills` 零标签页全套管理、跨平台 `npm run onboard` 一键换号、冷启动重试、Antigravity 插件生态与运维工具链）。
 - 协议：[MIT](LICENSE)

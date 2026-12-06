@@ -8,7 +8,7 @@
 
 [简体中文](README.zh-CN.md) | English
 
-A **zero-tab, minimal-permission Gemini Web App MCP bridge + turnkey Antigravity (AGY) plugin** that lets local AI coding agents (Antigravity, Claude Code, Codex, Cursor, Windsurf, etc.) reuse your signed-in **Gemini Web App** subscription (`https://gemini.google.com/app`)—with **no API key**, **no cookie export**, **no Chrome CDP debugging flags**, **zero popups**, **zero focus stealing**, plus **Gemini 4 Native `/skills` cloud sync** and **one-command account switching (`onboard`)**.
+A **zero-tab, minimal-permission Gemini Web App MCP bridge + turnkey Antigravity (AGY) plugin** that lets local AI coding agents (Antigravity, Claude Code, Codex, Cursor, Windsurf, etc.) reuse your signed-in **Gemini Web App** subscription (`https://gemini.google.com/app`)—with **no API key**, **no cookie export**, **no Chrome CDP flags**, **zero popups**, **zero focus stealing**, plus **Gemini 4 Native `/skills` cloud sync** and **one-command account switching (`npm run onboard`)**.
 
 > **Disclaimer**: This is an unofficial community tool and is not affiliated with or endorsed by Google. It reuses your local signed-in browser session and non-public Gemini Web endpoints, which Google may change at any time. Intended strictly for personal local development and research—never use it to bypass login, CAPTCHA, rate limits, or Google's Terms of Service.
 
@@ -16,16 +16,16 @@ A **zero-tab, minimal-permission Gemini Web App MCP bridge + turnkey Antigravity
 
 ## Highlights (v2.12.0)
 
-- **Zero-Tab by Default**: Prompts, file/directory uploads (small text files `<=64KB` auto-inlined), `create_image` (use `downloadImagesDir` to save images to disk), `gemini_get_conversation`, `gemini_list_notebooks` (`notebookIds`), `gemini_gems` / `gemini_list_gems`, `gemini_tasks`, `gemini_usage`, and `gemini_status` all run directly inside the MV3 Service Worker without opening browser tabs.
-- **Gemini 4 Native `/skills` Zero-Tab Lifecycle (`gemini_gems`, new in v2.12)**: Built for the 2026-12 Gemini 4 migration from custom `/gems` to Native Managed Skills (`/skills`). Features pure-JS PKZIP + CRC-32 packaging, Scotty `agent_skills` resumable upload, full `list / get / create / update / upsert / enable / disable / delete` management, display-name/slug resolution (pass `gemId: "agy-code-auditor"` directly), and `enabled: false` cloud hosting so everyday Gemini Web chats stay 100% unpolluted (never touches global Saved Info).
-- **Zero-Residue Cleanup & Resilient Long Runs**: One-shot asks default to temporary chats with durable local cleanup (`CleanupQueue`). Defaults to `Carbon` high thinking (420s timeout) and `Neon` (300s timeout); transparently routes legacy `feature: "deep_research"` to zero-tab native search reasoning; retries transient cold-start `get_usage` failures once; supports lock-free parallel `Carbon` + `Neon` runs, 135s sync-to-async handoff, and `GEMINI_AUTH_USER_POOL=0,1` multi-account failover.
-- **Turnkey Antigravity Plugin & Cross-Platform CLI (`integrations/antigravity-plugin`)**: Ships 5 ready-to-sync cloud specialist skills (`agy-memory-distiller`, `agy-evidence-scout`, `agy-code-auditor`, `agy-prose-critic`, `agy-continuity-checker`) and a cross-platform Python CLI supporting `health`, `onboard` (one-command Google account switch + cache clear + quota check + 5-skill sync), `sync-gems`, `reload`, and `redact-check`.
+- **Silent Zero-Tab Execution**: Prompts, file/directory uploads (small text files `<=64KB` auto-inlined), `create_image` (use `downloadImagesDir` to save images to disk), NotebookLM lookups, and usage checks run directly inside the MV3 Service Worker—no new windows, no tab switching, no focus stealing.
+- **Native Gemini 4 `/skills` Cloud Sync**: Manage cloud Skills zero-tab with zero popups. The 5 built-in specialist skills stay hosted with `enabled: false` by default and mount only when explicitly requested (e.g., `gemId: "agy-code-auditor"`), keeping your everyday Gemini Web chats 100% unpolluted (never touches global Saved Info).
+- **Zero-Residue Cleanup & Clear Model Tiers**: One-shot asks use temporary chats plus a durable cleanup queue so your Gemini sidebar stays clean. Generous timeouts by tier: `Carbon` (Web UI **Code & complex**, 420s default), `Neon` (Web UI **Pro / Deeper analysis**, alias `"Pro"`, 300s default), and `Hydrogen` (Web UI **Fast / Everyday help**, alias `"Fast"`). Supports lock-free parallel runs, 135s sync-to-async handoff, and `GEMINI_AUTH_USER_POOL=0,1` multi-account failover.
+- **Turnkey Antigravity Plugin + One-Command Account Switch**: Ships 5 ready-to-use specialist cloud skills and a cross-platform `npm run onboard` command that starts the daemon, clears stale session caches, checks quota, and syncs all 5 skills in one shot whenever you switch Google accounts.
 
 ```mermaid
 flowchart LR
   A["AI Agent (Antigravity / Claude Code / Cursor / Codex)"] -->|"stdio (--connect)"| B["Local Daemon (127.0.0.1:17321)"]
   B <-->|"Loopback WS + Mutual HMAC-SHA256"| C["Chrome / Vivaldi MV3 Service Worker (Zero Tabs)"]
-  C <-->|"StreamGenerate / Scotty / batchexecute"| D["gemini.google.com (/app & /skills)"]
+  C <-->|"Same-Origin Session RPC"| D["gemini.google.com (/app & /skills)"]
 ```
 
 ---
@@ -33,8 +33,8 @@ flowchart LR
 ## Prerequisites
 
 - **Node.js `>= 20`**
-- **Python `>= 3.10`** (only needed for the optional Antigravity plugin CLI)
-- **Chrome / Vivaldi / Edge / Brave** (Chromium 116+) signed in to `https://gemini.google.com/app` (the browser process stays open, no Gemini tab required)
+- **Python `>= 3.10`** (only needed for `npm run onboard` / `sync-skills` / `health`)
+- **Chrome / Vivaldi / Edge / Brave** (Chromium 116+) signed in to `https://gemini.google.com/app` (keep the browser running; no Gemini tab needs to stay open)
 
 ---
 
@@ -67,19 +67,25 @@ This generates a local 64-char HMAC token in your OS app-data folder (`bridge.js
 1. Open `chrome://extensions` (or `vivaldi://extensions` / `edge://extensions`) in your signed-in browser.
 2. Enable **Developer mode**.
 3. Click **Load unpacked** and select this repository's `extension/` directory.
-4. The extension auto-pairs silently and reports **Connected**.
+4. **Expected initial state**: Because the local daemon has not started yet, the extension popup will show **Disconnected / standby** right after loading—this is normal. Once you run `npm run onboard` in Step 4 (or connect from your MCP client in Step 5, which auto-starts `127.0.0.1:17321`), it switches to **Connected** within ~1 second.
 
-### 4. Sync the 5 Cloud Specialist Skills (Optional)
+### 4. One-Command Onboarding & Cloud Skill Sync (All Clients & OSes)
+
+Works across Windows CMD, PowerShell, macOS, and Linux from the repo root—whether you use Antigravity, Claude Code, or Cursor:
 
 ```bash
-# Initial onboarding or anytime you switch Google accounts:
-python ~/.gemini/config/plugins/gemini-app/cli.py onboard
+# First-time onboarding, or anytime you switch Google accounts in your browser:
+npm run onboard
 
-# Switch to a secondary account slot (/u/1) and persist it as default:
-python ~/.gemini/config/plugins/gemini-app/cli.py onboard --auth-user 1 --set-default
+# Switch to a secondary account slot (/u/1) and save it as default:
+npm run onboard -- --auth-user 1 --set-default
 ```
 
+> Also available: `npm run health` and `npm run sync-skills`.
+
 ### 5. Register in Generic MCP Clients
+
+> **Windows JSON note**: Always use **forward slashes** (e.g. `"E:/github/gemini-app-bridge/dist/index.js"`) or **escaped backslashes `\\`** in JSON files—single backslashes `\` will break JSON parsing.
 
 **Claude Code CLI**:
 ```bash
@@ -92,7 +98,7 @@ claude mcp add gemini-app -e GEMINI_DRIVER=extension -- node /abs/path/to/gemini
   "mcpServers": {
     "gemini-app": {
       "command": "node",
-      "args": ["/abs/path/to/gemini-app-bridge/dist/index.js", "--connect"],
+      "args": ["E:/github/gemini-app-bridge/dist/index.js", "--connect"],
       "env": {
         "GEMINI_DRIVER": "extension"
       }
@@ -109,12 +115,32 @@ args = ["/abs/path/to/gemini-app-bridge/dist/index.js", "--connect"]
 env = { GEMINI_DRIVER = "extension" }
 ```
 
+### 6. Everyday Usage (Just Ask in Plain Language)
+
+No need to memorize the 19 tool names—just prompt your agent naturally:
+
+- **Second-opinion code review**: *"Use `gemini-app` with `agy-code-auditor` to audit my uncommitted diff for concurrency or security bugs."*
+- **Primary-source research**: *"Ask `gemini-app` with `agy-evidence-scout` to check breaking changes in library X and include official links."*
+- **NotebookLM spec check**: *"List my NotebookLM notebooks, mount the Architecture Spec notebook, and verify whether my new endpoint conflicts with it."*
+
+---
+
+## Built-In Cloud Specialist Skills (5, Default `enabled: false`)
+
+| `gemId` (slug) | Recommended Model (Web UI Tier) | Focus |
+| --- | --- | --- |
+| `agy-memory-distiller` | `Carbon` (Code & complex) | Deduplicates and distills workspace `MEMORY.md` / `LEARNINGS.md` |
+| `agy-evidence-scout` | `Neon` (Pro / Deeper analysis) | Primary-source research (GitHub, papers, official docs with links & conflicts) |
+| `agy-code-auditor` | `Carbon` (Code & complex) | Independent code & security second opinion (`P0/P1/P2` + `Gate Verdict`) |
+| `agy-prose-critic` | `Carbon` (Code & complex) | Editorial critique for AI clichés and stiffness (reports symptoms only) |
+| `agy-continuity-checker` | `Carbon` (Code & complex) | Paired with NotebookLM (`notebookIds`) to audit large engineering specs, architecture docs, or long-form lore for contradictions |
+
 ---
 
 ## Exposed MCP Tools (19)
 
 - **Core**: `gemini_ask`, `gemini_poll` (single `jobId` or batch `jobIds`), `gemini_sessions`, `gemini_status`, `gemini_usage`, `gemini_wait_for_ready`
-- **Native Skills, Knowledge & Automation**: `gemini_gems` (v2.12 zero-tab `/skills` CRUD & toggle), `gemini_list_gems`, `gemini_list_notebooks` (`notebookIds`), `gemini_tasks` (`list/get/create/update/pause/resume/confirm/delete`)
+- **Native Skills, Knowledge & Automation**: `gemini_gems` (v2.12 zero-tab `/skills` CRUD & toggle via pure-JS PKZIP + CRC-32 and Scotty `agent_skills`), `gemini_list_gems`, `gemini_list_notebooks` (`notebookIds`), `gemini_tasks` (`list/get/create/update/pause/resume/confirm/delete`)
 - **History & Models**: `gemini_list_conversations`, `gemini_get_conversation`, `gemini_open_conversation`, `gemini_new_chat`, `gemini_list_models`, `gemini_select_model`
 - **DOM / Fallback**: `gemini_send_message`, `gemini_stop_generation`, `gemini_screenshot` (Playwright/CDP mode only)
 
@@ -145,5 +171,5 @@ npm test           # Full unit + extension E2E + Playwright integration test sui
 
 ## Attribution & License
 
-- Built on top of the MIT-licensed [Xhhemoing/gemini-app-mcp](https://github.com/Xhhemoing/gemini-app-mcp) engine and extended to `v2.12.0` with Gemini 4 Native `/skills` zero-tab lifecycle management, one-command `onboard` account switching, resilience fixes, and the cross-platform Antigravity plugin suite.
+- Built on top of the MIT-licensed [Xhhemoing/gemini-app-mcp](https://github.com/Xhhemoing/gemini-app-mcp) engine and extended to `v2.12.0` with Gemini 4 Native `/skills` zero-tab lifecycle management, cross-platform `npm run onboard`, resilience fixes, and the Antigravity plugin suite.
 - License: [MIT](LICENSE)
