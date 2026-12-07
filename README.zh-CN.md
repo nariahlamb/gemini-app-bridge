@@ -5,6 +5,7 @@
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20-339933.svg)](package.json)
 [![Version](https://img.shields.io/badge/Version-2.12.0-6366f1.svg)](package.json)
 [![Chrome MV3](https://img.shields.io/badge/Chrome%20Extension-MV3-4285F4.svg)](extension/manifest.json)
+[![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-1e293b.svg)](https://linux.do)
 
 [English](README.md) | 简体中文
 
@@ -175,4 +176,5 @@ npm test           # 全量单测 + 扩展 E2E + Playwright 集成测试（105 �
 ## 致谢与开源协议
 
 - 本项目底层 MCP 引擎与 MV3 桥接基础源自开源项目 [Xhhemoing/gemini-app-mcp](https://github.com/Xhhemoing/gemini-app-mcp)（MIT License），在此基础上升级至 `v2.12.0`（适配 Gemini 4 Native `/skills` 零标签页全套管理、跨平台 `npm run onboard` 一键换号、冷启动重试、Antigravity 插件生态与运维工具链）。
+- 社区友链与致谢：[LINUX DO](https://linux.do) — 欢迎来 LINUX DO 社区交流与反馈。
 - 协议：[MIT](LICENSE)

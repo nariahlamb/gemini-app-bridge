@@ -5,6 +5,7 @@
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20-339933.svg)](package.json)
 [![Version](https://img.shields.io/badge/Version-2.12.0-6366f1.svg)](package.json)
 [![Chrome MV3](https://img.shields.io/badge/Chrome%20Extension-MV3-4285F4.svg)](extension/manifest.json)
+[![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-1e293b.svg)](https://linux.do)
 
 [简体中文](README.zh-CN.md) | English
 
@@ -172,4 +173,5 @@ npm test           # Full unit + extension E2E + Playwright integration test sui
 ## Attribution & License
 
 - Built on top of the MIT-licensed [Xhhemoing/gemini-app-mcp](https://github.com/Xhhemoing/gemini-app-mcp) engine and extended to `v2.12.0` with Gemini 4 Native `/skills` zero-tab lifecycle management, cross-platform `npm run onboard`, resilience fixes, and the Antigravity plugin suite.
+- Community & Friends: [LINUX DO](https://linux.do) — Thanks to the LINUX DO community for inspiration and discussions.
 - License: [MIT](LICENSE)
