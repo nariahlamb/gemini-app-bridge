@@ -7,7 +7,14 @@ const DEFAULT_SETTINGS = {
   port: 17321,
   token: "",
   authUser: "",
+  accountTier: "pro",
 };
+
+function normalizeAccountTier(raw) {
+  const s = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (s === "ultra" || s === "auto" || s === "pro") return s;
+  return "pro";
+}
 
 const RECONNECT_ALARM = "gemini-mcp-reconnect";
 const IDLE_CLOSE_MS = 45_000;
@@ -38,7 +45,13 @@ const USAGE_RETRY_MS = 10 * 60_000;
 const USAGE_ASKED_AGAIN_MS = 60_000;
 const usageCache = new Map(); // authUserKey -> { at, promise, snapshot, failed }
 const usageAskedAt = new Map(); // authUserKey -> ms
-const APP_TOKEN_TTL_MS = 20 * 60_000;
+const APP_TOKEN_TTL_MS = 15 * 60_000;
+const TOKEN_KEEPALIVE_INTERVAL_MS = 10 * 60_000;
+const RECOVERY_FAILURE_COOLDOWN_MS = 60_000;
+const AUTH_TAB_REFRESH_TIMEOUT_MS = 22_000;
+const AUTH_TAB_MANUAL_TIMEOUT_MS = 25_000;
+const PASSIVE_TAB_CAPTURE_MIN_MS = 15_000;
+const LOCAL_CONFIG_RELOAD_COOLDOWN_MS = 30_000;
 const DEFAULT_BL = "boq_gemini-web-uiserver_20261118.04_p0";
 const BL_VALUE_RE = /^boq_[a-z0-9-]+_\d{8}\.\d{2}_p\d+$/;
 const SNLM0E_RE = /"SNlM0e":"([^"]{10,200})"/;
@@ -46,7 +59,17 @@ const CFB2H_RE = /"cfb2h":"([^"]{10,120})"/;
 const KNDNFF_RE = /"KnDnFf":"([^"]+)"/;
 const YLRO7B_RE = /"Ylro7b":"([^"]*)"/;
 const DEFAULT_SKILLS_PUSH_ID = "feeds/nrij2vo2gajxiu";
-const appTokenCache = new Map(); // authSlot -> { at, xsrf, bl, skillsPushId, clientPctx }
+const appTokenCache = new Map(); // authSlot -> { at, xsrf, bl, skillsPushId, clientPctx, source }
+const slotAuthMeta = new Map(); // authSlot -> sanitized auth status metadata
+const inFlightSessionRecoveries = new Map(); // authSlot -> Promise
+const activeAuthRefreshTabIds = new Set(); // temporary silent auth refresh tabs protected from orphan sweep
+const lastPassiveCaptureBySlot = new Map(); // authSlot -> ms
+const lastKeepaliveAttemptBySlot = new Map(); // authSlot -> ms
+let lastLocalConfigAutoReloadMs = 0;
+const TRANSIENT_AUTH_PATH_RE =
+  /\/(?:PassiveLogin|CheckCookie|RotateCookies(?:Page)?|SetSID|MergeSession|accounts\/SetOSID|o\/oauth2\/iframerpc)/i;
+const INTERACTIVE_LOGIN_PATH_RE =
+  /\/(?:ServiceLogin|v3\/signin|AccountChooser|InteractiveLogin|signin\/(?:v2|rejected|oauth|identifier))/i;
 const FAST_MODEL_HEX = {
   carbon: "95a4c0abcba24364",
   neon: "e6fa609c3fa255c0",
@@ -99,6 +122,9 @@ function getAllOwnedManagedTabIds() {
   const owned = new Set();
   if (Number.isInteger(activeManagedTabId)) owned.add(activeManagedTabId);
   for (const id of slotManagedTabs.values()) {
+    if (Number.isInteger(id)) owned.add(id);
+  }
+  for (const id of activeAuthRefreshTabIds) {
     if (Number.isInteger(id)) owned.add(id);
   }
   return owned;
@@ -200,11 +226,59 @@ async function loadBundledLocalConfig(forceOverwrite = false) {
         ? { port: data.port }
         : {}),
       ...(typeof data.authUser === "string" ? { authUser: data.authUser.trim() } : {}),
+      ...(typeof data.accountTier === "string" ? { accountTier: normalizeAccountTier(data.accountTier) } : {}),
     };
     await chrome.storage.local.set(next);
     return true;
   } catch {
     return false;
+  }
+}
+
+async function reloadBundledLocalConfigIfChanged() {
+  if (!chrome.runtime?.getURL || typeof fetch !== "function") {
+    return { updated: false, reason: "unsupported" };
+  }
+  try {
+    const resp = await fetch(chrome.runtime.getURL("local-config.json"), { cache: "no-store" });
+    if (!resp.ok) return { updated: false, reason: `http_${resp.status}` };
+    const data = await resp.json();
+    if (!data || typeof data !== "object" || typeof data.token !== "string" || data.token.trim().length < 16) {
+      return { updated: false, reason: "invalid_token" };
+    }
+    const nextToken = data.token.trim();
+    const existing = await chrome.storage.local.get(["token", "port", "authUser", "accountTier"]).catch(() => ({}));
+    const prevToken = typeof existing.token === "string" ? existing.token.trim() : "";
+    const prevAuthUser = typeof existing.authUser === "string" ? existing.authUser.trim() : "";
+    const prevAccountTier = normalizeAccountTier(existing.accountTier);
+    const nextPort =
+      Number.isInteger(data.port) && data.port >= 1024 && data.port <= 65535
+        ? data.port
+        : existing.port || DEFAULT_SETTINGS.port;
+    const hasBundledAuthUser = typeof data.authUser === "string";
+    const nextAuthUser = hasBundledAuthUser ? data.authUser.trim() : prevAuthUser;
+    const hasBundledTier = typeof data.accountTier === "string";
+    const nextAccountTier = hasBundledTier ? normalizeAccountTier(data.accountTier) : prevAccountTier;
+
+    if (
+      prevToken === nextToken &&
+      existing.port === nextPort &&
+      prevAuthUser === nextAuthUser &&
+      prevAccountTier === nextAccountTier
+    ) {
+      return { updated: false, reason: "unchanged", port: nextPort };
+    }
+    const next = {
+      enabled: true,
+      token: nextToken,
+      port: nextPort,
+      ...(hasBundledAuthUser ? { authUser: nextAuthUser } : {}),
+      ...(hasBundledTier ? { accountTier: nextAccountTier } : {}),
+    };
+    await chrome.storage.local.set(next);
+    return { updated: true, port: nextPort, authUser: nextAuthUser, accountTier: nextAccountTier };
+  } catch (err) {
+    return { updated: false, reason: err instanceof Error ? err.message : String(err) };
   }
 }
 
@@ -215,12 +289,14 @@ async function getSettings() {
     "port",
     "token",
     "authUser",
+    "accountTier",
   ]);
   return {
     enabled: stored.enabled !== undefined ? Boolean(stored.enabled) : DEFAULT_SETTINGS.enabled,
     port: Number.isInteger(stored.port) && stored.port > 0 ? stored.port : DEFAULT_SETTINGS.port,
     token: typeof stored.token === "string" ? stored.token.trim() : "",
     authUser: typeof stored.authUser === "string" ? stored.authUser.trim() : "",
+    accountTier: normalizeAccountTier(stored.accountTier),
   };
 }
 
@@ -1049,8 +1125,10 @@ async function fetchGeminiUsage(params = {}) {
       } finally {
         if (timer) clearTimeout(timer);
       }
-      if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400) || res.status === 401 || res.status === 403) {
-        throw new Error("Google session is not signed in or expired in Chrome.");
+      if (isAuthRejectionResponse(res)) {
+        const authErr = new Error("Google session is not signed in or expired in Chrome.");
+        authErr.authCode = "AUTH_REJECTED";
+        throw authErr;
       }
       if (!res.ok) {
         throw new Error(`Gemini usage endpoint returned HTTP ${res.status}.`);
@@ -1064,9 +1142,23 @@ async function fetchGeminiUsage(params = {}) {
       try {
         snapshot = await fetchOnce();
       } catch (firstErr) {
-        if (!isTransientUsageError(firstErr)) throw firstErr;
-        await new Promise((resolve) => setTimeout(resolve, 450));
-        snapshot = await fetchOnce();
+        if (firstErr?.authCode === "AUTH_REJECTED" && !params.skipAuthRecovery) {
+          const rec = await recoverSessionTokens(authSlot, {
+            mode: "auto",
+            reason: "usage_auth_rejected",
+            throwOnFailure: false,
+          });
+          if (rec.ok) {
+            snapshot = await fetchOnce();
+          } else {
+            throw firstErr;
+          }
+        } else if (isTransientUsageError(firstErr)) {
+          await new Promise((resolve) => setTimeout(resolve, 450));
+          snapshot = await fetchOnce();
+        } else {
+          throw firstErr;
+        }
       }
       entry.snapshot = snapshot;
       if (snapshot.subscriptionTier) {
@@ -1085,14 +1177,32 @@ async function fetchGeminiUsage(params = {}) {
       }
       return snapshot;
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const isSchemaMismatch =
+        /field does not exist|ViewerRpcs\.getUserStatus|did not include getUsageInfo/i.test(errMsg);
       entry.failed = true;
       entry.transientError = isTransientUsageError(err);
-      const snapshot = {
-        ok: false,
-        windows: [],
-        fetchedAt: Date.now(),
-        error: err instanceof Error ? err.message : String(err),
-      };
+      const fallbackTier =
+        settings.accountTier === "ultra"
+          ? "GOOGLE_ONE_AI_ULTRA"
+          : settings.accountTier === "pro"
+            ? "PRO"
+            : null;
+      const snapshot = isSchemaMismatch
+        ? {
+            ok: true,
+            usageUnsupported: true,
+            subscriptionTier: fallbackTier,
+            windows: [],
+            fetchedAt: Date.now(),
+            warning: `Gemini GraphQL usage endpoint changed (${errMsg}); falling back to configured tier (${settings.accountTier}).`,
+          }
+        : {
+            ok: false,
+            windows: [],
+            fetchedAt: Date.now(),
+            error: errMsg,
+          };
       entry.snapshot = snapshot;
       return snapshot;
     }
@@ -1104,16 +1214,15 @@ async function fetchGeminiUsage(params = {}) {
 
 // --- Direct Same-Origin StreamGenerate Fast-Path (Zero Tabs, True Concurrency) ---
 
-function resolveFastModelConfig(requestedModel) {
+function resolveFastModelConfig(requestedModel, options = {}) {
   const raw = String(requestedModel || "").trim().toLowerCase();
   const wantsLow = /-thinking-low$|-low$|-no-think$/i.test(raw);
   const wantsMedium = !wantsLow && (/-thinking-medium$|-medium$/i.test(raw));
   const base = raw.replace(/-(?:thinking(?:-(?:high|medium|low))?|high|medium|low|xhigh|no-think)$/i, "");
+  const accountTier = normalizeAccountTier(options.accountTier);
+  const allowCarbon = accountTier === "ultra";
 
   if (
-    !base ||
-    base === "auto" ||
-    base === "gemini-auto" ||
     base === "carbon" ||
     base === "gemini-4-carbon" ||
     base === "4-carbon" ||
@@ -1126,14 +1235,26 @@ function resolveFastModelConfig(requestedModel) {
     base.includes("argon") ||
     base.includes("code & complex")
   ) {
+    if (allowCarbon) {
+      return {
+        hexId: FAST_MODEL_HEX.carbon,
+        mode: 8,
+        think: wantsLow ? 1 : wantsMedium ? 4 : 2,
+        requestedLabel: requestedModel || "Carbon",
+      };
+    }
     return {
-      hexId: FAST_MODEL_HEX.carbon,
-      mode: 8,
-      think: wantsLow ? 1 : wantsMedium ? 4 : 2,
-      requestedLabel: requestedModel || "Carbon",
+      hexId: FAST_MODEL_HEX.neon,
+      mode: 3,
+      think: wantsLow ? 1 : 2,
+      requestedLabel: "Neon",
+      mappedFrom: requestedModel || "Carbon",
     };
   }
   if (
+    !base ||
+    base === "auto" ||
+    base === "gemini-auto" ||
     base === "neon" ||
     base === "gemini-4-neon" ||
     base === "4-neon" ||
@@ -1148,7 +1269,7 @@ function resolveFastModelConfig(requestedModel) {
       hexId: FAST_MODEL_HEX.neon,
       mode: 3,
       think: wantsLow ? 1 : 2,
-      requestedLabel: requestedModel || "Neon",
+      requestedLabel: !base || base === "auto" || base === "gemini-auto" ? "Neon" : requestedModel || "Neon",
     };
   }
   if (
@@ -1204,9 +1325,243 @@ function base64ToUint8Array(b64) {
   return out;
 }
 
+function isAuthRejectionResponse(res) {
+  return (
+    res.type === "opaqueredirect" ||
+    (res.status >= 300 && res.status < 400) ||
+    res.status === 401 ||
+    res.status === 403
+  );
+}
+
+function extractAuthSlotFromUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:" || parsed.hostname !== "gemini.google.com") return null;
+    const m = /^\/u\/(\d+)(?:\/|$)/.exec(parsed.pathname);
+    return m ? Number.parseInt(m[1], 10) : 0;
+  } catch {
+    return null;
+  }
+}
+
+function formatSlotLabel(authSlot) {
+  return authSlot > 0 ? `/u/${authSlot}` : "/app";
+}
+
+function maskTokenPreview(raw) {
+  return typeof raw === "string" && raw.length >= 8 ? `${raw.slice(0, 6)}...` : "";
+}
+
+function classifyAuthRefreshTabUrl(rawUrl, authSlot) {
+  if (!rawUrl || typeof rawUrl !== "string") return { kind: "loading" };
+  if (VERIFICATION_URL_RE.test(rawUrl)) return { kind: "verification" };
+  if (isErrorPageUrl(rawUrl)) return { kind: "network_error" };
+  if (isGeminiOrigin(rawUrl)) {
+    const actualSlot = extractAuthSlotFromUrl(rawUrl);
+    if (actualSlot === authSlot) return { kind: "gemini_ready" };
+    return { kind: "slot_mismatch", actualSlot: actualSlot ?? 0 };
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    if (LOGIN_HOST_RE.test(parsed.hostname)) {
+      const pathAndQuery = `${parsed.pathname}${parsed.search}`;
+      if (INTERACTIVE_LOGIN_PATH_RE.test(pathAndQuery)) {
+        return { kind: "interactive_login" };
+      }
+      if (TRANSIENT_AUTH_PATH_RE.test(pathAndQuery)) {
+        return { kind: "transitional" };
+      }
+      return { kind: "transitional_unknown" };
+    }
+  } catch {
+    // ignore invalid url
+  }
+  return { kind: "other" };
+}
+
+function defaultSlotAuthMeta() {
+  return {
+    status: "unknown",
+    updatedAt: null,
+    expiresAt: null,
+    source: null,
+    tokenPreview: null,
+    bl: null,
+    lastAutoRefreshAt: null,
+    autoRefreshCount: 0,
+    lastError: null,
+    lastFailureAt: null,
+    cooldownUntil: 0,
+    everSucceeded: false,
+  };
+}
+
+let slotAuthMetaHydrated = false;
+async function hydrateSlotAuthMeta() {
+  if (slotAuthMetaHydrated) return;
+  slotAuthMetaHydrated = true;
+  if (!chrome.storage?.session?.get) return;
+  const stored = await chrome.storage.session.get(["slotAuthMeta"]).catch(() => ({}));
+  const persisted = stored?.slotAuthMeta;
+  if (!persisted || typeof persisted !== "object") return;
+  for (const [k, v] of Object.entries(persisted)) {
+    if (v && typeof v === "object" && !slotAuthMeta.has(k)) {
+      slotAuthMeta.set(k, { ...defaultSlotAuthMeta(), ...v });
+    }
+  }
+}
+
+function getSlotAuthMetaSync(authSlot) {
+  const key = String(authSlot);
+  const existing = slotAuthMeta.get(key);
+  if (existing) return existing;
+  const fresh = defaultSlotAuthMeta();
+  slotAuthMeta.set(key, fresh);
+  return fresh;
+}
+
+function persistSlotAuthMetaAsync() {
+  if (!chrome.storage?.session?.set) return;
+  const obj = Object.fromEntries(slotAuthMeta.entries());
+  void chrome.storage.session.set({ slotAuthMeta: obj }).catch(() => {});
+}
+
+function updateSlotAuthMeta(authSlot, patch) {
+  const key = String(authSlot);
+  const prev = getSlotAuthMetaSync(authSlot);
+  const next = { ...prev, ...patch };
+  slotAuthMeta.set(key, next);
+  persistSlotAuthMetaAsync();
+  return next;
+}
+
+async function hydrateCachedTokenForSlot(authSlot) {
+  const key = String(authSlot);
+  const cached = appTokenCache.get(key);
+  if (cached) return cached;
+  if (!chrome.storage?.session?.get) return null;
+  const stored = await chrome.storage.session.get(["appTokenCache"]).catch(() => ({}));
+  const persisted = stored?.appTokenCache?.[key];
+  if (persisted && persisted.xsrf) {
+    appTokenCache.set(key, persisted);
+    return persisted;
+  }
+  return null;
+}
+
+async function buildPublicTokenStatus(authSlot) {
+  await hydrateSlotAuthMeta();
+  const key = String(authSlot);
+  const now = Date.now();
+  const cached = await hydrateCachedTokenForSlot(authSlot);
+  const meta = getSlotAuthMetaSync(authSlot);
+  const hasToken = Boolean(cached?.xsrf);
+  const expiresAt = hasToken ? cached.at + APP_TOKEN_TTL_MS : meta.expiresAt;
+  const remainingMs = hasToken ? Math.max(0, expiresAt - now) : 0;
+  const expired = hasToken ? remainingMs <= 0 : meta.status === "expired";
+
+  let status = meta.status || "unknown";
+  if (status !== "refreshing") {
+    if (hasToken && !expired) {
+      status = "valid";
+    } else if (hasToken && expired && (status === "valid" || status === "unknown")) {
+      status = "expired";
+    } else if (!hasToken && status === "valid") {
+      status = "expired";
+    }
+  }
+
+  const usageSnap = usageCache.get(key)?.snapshot;
+  const usageSummary =
+    usageSnap && usageSnap.ok
+      ? {
+          subscriptionTier: usageSnap.subscriptionTier ?? null,
+          windows: Array.isArray(usageSnap.windows) ? usageSnap.windows : [],
+          fetchedAt: usageSnap.fetchedAt,
+        }
+      : null;
+
+  const cooldownRemainingMs = Math.max(0, (meta.cooldownUntil || 0) - now);
+  return {
+    authSlot,
+    slotLabel: formatSlotLabel(authSlot),
+    status,
+    hasToken,
+    expired,
+    tokenPreview: hasToken ? maskTokenPreview(cached.xsrf) : meta.tokenPreview || null,
+    updatedAt: hasToken ? cached.at : meta.updatedAt || null,
+    expiresAt: expiresAt || null,
+    remainingMs,
+    source: (hasToken && cached.source) || meta.source || null,
+    bl: (hasToken && cached.bl) || meta.bl || null,
+    lastAutoRefreshAt: meta.lastAutoRefreshAt || null,
+    autoRefreshCount: meta.autoRefreshCount || 0,
+    lastError: meta.lastError || null,
+    lastFailureAt: meta.lastFailureAt || null,
+    inCooldown: cooldownRemainingMs > 0,
+    cooldownRemainingMs,
+    everSucceeded: Boolean(meta.everSucceeded),
+    ...(usageSummary ? { usageSummary } : {}),
+  };
+}
+
+function parseBootstrapHtmlTokens(html, cached, source = "direct_fetch") {
+  const xsrfMatch = SNLM0E_RE.exec(String(html || ""));
+  if (!xsrfMatch?.[1]) return null;
+  const blMatch = CFB2H_RE.exec(html);
+  const bl = blMatch?.[1] && BL_VALUE_RE.test(blMatch[1]) ? blMatch[1] : cached?.bl || DEFAULT_BL;
+  const skillsPushId = KNDNFF_RE.exec(html)?.[1] || cached?.skillsPushId || DEFAULT_SKILLS_PUSH_ID;
+  const clientPctx = YLRO7B_RE.exec(html)?.[1] || cached?.clientPctx || "";
+  return { at: Date.now(), xsrf: xsrfMatch[1], bl, skillsPushId, clientPctx, source };
+}
+
+async function persistAppTokenEntry(authSlot, entry) {
+  const key = String(authSlot);
+  const normalized = {
+    at: entry.at || Date.now(),
+    xsrf: entry.xsrf,
+    bl: entry.bl || DEFAULT_BL,
+    skillsPushId: entry.skillsPushId || DEFAULT_SKILLS_PUSH_ID,
+    clientPctx: entry.clientPctx || "",
+    source: entry.source || "direct_fetch",
+  };
+  appTokenCache.set(key, normalized);
+  const existingUsage = usageCache.get(key);
+  if (existingUsage?.failed) {
+    usageCache.delete(key);
+  }
+  updateSlotAuthMeta(authSlot, {
+    status: "valid",
+    updatedAt: normalized.at,
+    expiresAt: normalized.at + APP_TOKEN_TTL_MS,
+    source: normalized.source,
+    tokenPreview: maskTokenPreview(normalized.xsrf),
+    bl: normalized.bl,
+    lastError: null,
+    cooldownUntil: 0,
+    everSucceeded: true,
+  });
+  if (socketAuthenticated && (lastStatusSummary === "login_warning" || lastStatusSummary === "gate_warning")) {
+    await updateBadge("connected").catch(() => {});
+  }
+  if (chrome.storage?.session?.set) {
+    const prev = await chrome.storage.session.get(["appTokenCache"]).catch(() => ({}));
+    await chrome.storage.session
+      .set({ appTokenCache: { ...(prev?.appTokenCache || {}), [key]: normalized } })
+      .catch(() => {});
+  }
+  return normalized;
+}
+
 function invalidateAppTokenCache(authSlot) {
   const key = String(authSlot);
   appTokenCache.delete(key);
+  const prevMeta = slotAuthMeta.get(key);
+  if (prevMeta && prevMeta.status === "valid") {
+    updateSlotAuthMeta(authSlot, { status: "expired" });
+  }
   if (chrome.storage?.session?.get && chrome.storage?.session?.set) {
     void chrome.storage.session
       .get(["appTokenCache"])
@@ -1220,7 +1575,628 @@ function invalidateAppTokenCache(authSlot) {
   }
 }
 
-async function fetchAppBootstrapTokens(authSlot, forceRefresh = false) {
+async function directFetchAppBootstrapTokens(authSlot, options = {}) {
+  const key = String(authSlot);
+  const cached = appTokenCache.get(key);
+  const timeoutMs = options.timeoutMs ?? 15_000;
+  const source = options.source || "direct_fetch";
+  const base = authSlot > 0 ? `https://gemini.google.com/u/${authSlot}` : "https://gemini.google.com";
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = controller
+    ? setTimeout(
+        () => controller.abort(new Error(`FAST_TIMEOUT: Gemini /app bootstrap timed out after ${timeoutMs}ms.`)),
+        timeoutMs,
+      )
+    : null;
+  let res;
+  try {
+    res = await fetch(`${base}/app`, {
+      method: "GET",
+      credentials: "include",
+      redirect: "manual",
+      headers: { Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" },
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } catch (err) {
+    const reason = controller?.signal?.reason;
+    if (reason instanceof Error) {
+      reason.authCode = "TIMEOUT";
+      throw reason;
+    }
+    if (err && (err.name === "AbortError" || /aborted/i.test(String(err.message || "")))) {
+      const abortErr = new Error(`FAST_TIMEOUT: Gemini /app bootstrap aborted after ${timeoutMs}ms.`);
+      abortErr.authCode = "TIMEOUT";
+      throw abortErr;
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  if (isAuthRejectionResponse(res)) {
+    const authErr = new Error("NEEDS_LOGIN: Google session is not signed in or expired in Chrome.");
+    authErr.authCode = "AUTH_REJECTED";
+    throw authErr;
+  }
+  if (!res.ok) {
+    const httpErr = new Error(`FAST_PROTOCOL_MISMATCH: Gemini /app bootstrap returned HTTP ${res.status}.`);
+    httpErr.authCode = "HTTP_ERROR";
+    throw httpErr;
+  }
+  const html = await res.text();
+  const entry = parseBootstrapHtmlTokens(html, cached, source);
+  if (!entry) {
+    const missingErr = new Error("NEEDS_LOGIN: Could not extract SNlM0e XSRF token from Gemini /app.");
+    missingErr.authCode = "MISSING_XSRF";
+    throw missingErr;
+  }
+  return persistAppTokenEntry(authSlot, entry);
+}
+
+async function findMatchingGeminiTabs(authSlot, preferredTabId = null) {
+  if (typeof chrome.tabs?.query !== "function") return [];
+  const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" }).catch(() => []);
+  if (!Array.isArray(tabs) || tabs.length === 0) return [];
+  const filtered = tabs.filter(
+    (t) =>
+      t &&
+      Number.isInteger(t.id) &&
+      !t.discarded &&
+      !activeAuthRefreshTabIds.has(t.id) &&
+      extractAuthSlotFromUrl(t.url || "") === authSlot,
+  );
+  filtered.sort((a, b) => {
+    const aPref = Number.isInteger(preferredTabId) && a.id === preferredTabId ? 1 : 0;
+    const bPref = Number.isInteger(preferredTabId) && b.id === preferredTabId ? 1 : 0;
+    if (aPref !== bPref) return bPref - aPref;
+    const aAct = a.active ? 1 : 0;
+    const bAct = b.active ? 1 : 0;
+    if (aAct !== bAct) return bAct - aAct;
+    const aDone = a.status === "complete" ? 1 : 0;
+    const bDone = b.status === "complete" ? 1 : 0;
+    return bDone - aDone;
+  });
+  return filtered;
+}
+
+async function extractTokensFromGeminiTab(tabId, authSlot, options = {}) {
+  if (typeof chrome.scripting?.executeScript !== "function") {
+    return { ok: false, unsupported: true };
+  }
+  const timeoutMs = options.timeoutMs ?? 6_000;
+  const tryFetch = options.tryFetch !== false;
+  const base = authSlot > 0 ? `https://gemini.google.com/u/${authSlot}` : "https://gemini.google.com";
+  let execResult;
+  try {
+    const [res] = await withBoundedTimeout(
+      chrome.scripting.executeScript({
+        target: { tabId },
+        world: "MAIN",
+        func: async (baseUrl, shouldFetch) => {
+          const readWiz = () => {
+            const wiz = window.WIZ_global_data;
+            if (!wiz || typeof wiz !== "object") return null;
+            const xsrf = typeof wiz.SNlM0e === "string" ? wiz.SNlM0e : "";
+            if (!xsrf || xsrf.length < 10) return null;
+            return {
+              xsrf,
+              bl: typeof wiz.cfb2h === "string" ? wiz.cfb2h : "",
+              skillsPushId: typeof wiz.KnDnFf === "string" ? wiz.KnDnFf : "",
+              clientPctx: typeof wiz.Ylro7b === "string" ? wiz.Ylro7b : "",
+            };
+          };
+          const wiz = readWiz();
+          let fetched = null;
+          let fetchStatus = null;
+          if (shouldFetch) {
+            try {
+              const r = await fetch(`${baseUrl}/app`, {
+                method: "GET",
+                credentials: "include",
+                redirect: "manual",
+                headers: { Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" },
+              });
+              fetchStatus = r.type === "opaqueredirect" ? "opaqueredirect" : r.status;
+              if (r.type !== "opaqueredirect" && r.ok) {
+                const html = await r.text();
+                const xm = /"SNlM0e":"([^"]{10,200})"/.exec(html);
+                if (xm?.[1]) {
+                  fetched = {
+                    xsrf: xm[1],
+                    bl: /"cfb2h":"([^"]{10,120})"/.exec(html)?.[1] || "",
+                    skillsPushId: /"KnDnFf":"([^"]+)"/.exec(html)?.[1] || "",
+                    clientPctx: /"Ylro7b":"([^"]*)"/.exec(html)?.[1] || "",
+                  };
+                }
+              }
+            } catch (e) {
+              fetchStatus = e instanceof Error ? e.message : String(e);
+            }
+          }
+          return { fetched, wiz, fetchStatus };
+        },
+        args: [base, tryFetch],
+      }),
+      timeoutMs,
+      "executeScript(extractTokensFromGeminiTab)",
+    );
+    execResult = res?.result ?? null;
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  }
+  const cached = appTokenCache.get(String(authSlot));
+  if (execResult?.fetched?.xsrf) {
+    const f = execResult.fetched;
+    const entry = await persistAppTokenEntry(authSlot, {
+      at: Date.now(),
+      xsrf: f.xsrf,
+      bl: f.bl && BL_VALUE_RE.test(f.bl) ? f.bl : cached?.bl || DEFAULT_BL,
+      skillsPushId: f.skillsPushId || cached?.skillsPushId || DEFAULT_SKILLS_PUSH_ID,
+      clientPctx: f.clientPctx || cached?.clientPctx || "",
+      source: options.source || "tab_fetch",
+    });
+    return { ok: true, entry, source: entry.source };
+  }
+  return {
+    ok: false,
+    reason: execResult?.fetchStatus ? `tab_fetch_${execResult.fetchStatus}` : "tab_fetch_failed",
+    ...(execResult?.wiz?.xsrf ? { wizTokens: execResult.wiz } : {}),
+  };
+}
+
+async function trackTempAuthTabId(tabId, add) {
+  if (!chrome.storage?.local?.get || !chrome.storage?.local?.set) return;
+  try {
+    const localData = await chrome.storage.local.get(["managedTabIds"]).catch(() => ({}));
+    const prev = Array.isArray(localData?.managedTabIds)
+      ? localData.managedTabIds.filter((id) => Number.isInteger(id))
+      : [];
+    const next = add
+      ? Array.from(new Set([...prev.slice(-24), tabId]))
+      : prev.filter((id) => id !== tabId);
+    await chrome.storage.local.set({ managedTabIds: next }).catch(() => {});
+  } catch {
+    // ignore
+  }
+}
+
+async function probeAuthRecoveryTabTokens(tabId, authSlot, sourceLabel, maxWaitMs) {
+  const stepTimeout = Math.max(1500, Math.min(5000, maxWaitMs));
+  try {
+    const entry = await directFetchAppBootstrapTokens(authSlot, {
+      timeoutMs: stepTimeout,
+      source: sourceLabel,
+    });
+    return { ok: true, entry };
+  } catch {
+    // RotateCookiesPage iframe may still be rotating __Secure-1PSIDTS
+  }
+  const tabExt = await extractTokensFromGeminiTab(tabId, authSlot, {
+    tryFetch: true,
+    timeoutMs: Math.max(1500, Math.min(4000, maxWaitMs)),
+    source: sourceLabel,
+  });
+  if (tabExt.ok) {
+    try {
+      const swVerified = await directFetchAppBootstrapTokens(authSlot, {
+        timeoutMs: Math.max(1500, Math.min(4000, maxWaitMs)),
+        source: sourceLabel,
+      });
+      return { ok: true, entry: swVerified };
+    } catch {
+      // Wait briefly for SW cookie jar to catch up before next probe
+    }
+  }
+  return { ok: false };
+}
+
+async function waitForTabAuthRecovery(tabId, authSlot, options = {}) {
+  const timeoutMs = options.timeoutMs ?? AUTH_TAB_REFRESH_TIMEOUT_MS;
+  const sourceLabel = options.sourceLabel || "silent_tab";
+  const deadline = Date.now() + timeoutMs;
+  let stableKind = null;
+  let stableSince = 0;
+  let geminiReadySince = 0;
+  let lastReadyProbeAt = 0;
+  let completeReadyProbes = 0;
+  let lastUrl = "";
+
+  while (Date.now() < deadline) {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab) {
+      return {
+        ok: false,
+        status: "error",
+        error: "NEEDS_LOGIN: Auth refresh tab was closed before completion.",
+      };
+    }
+    const url = tab.pendingUrl || tab.url || "";
+    lastUrl = url;
+    const cls = classifyAuthRefreshTabUrl(url, authSlot);
+    const now = Date.now();
+
+    if (cls.kind === "verification") {
+      return {
+        ok: false,
+        status: "needs_human_verification",
+        error:
+          "NEEDS_LOGIN: Google requires human verification (CAPTCHA / 2FA) to refresh the session.",
+      };
+    }
+    if (cls.kind === "network_error") {
+      return {
+        ok: false,
+        status: "error",
+        error: "FAST_PROTOCOL_MISMATCH: Gemini page failed to load while refreshing session.",
+      };
+    }
+
+    if (cls.kind === "gemini_ready") {
+      stableKind = null;
+      if (!geminiReadySince) geminiReadySince = now;
+      // Probe once complete, or after 1.5s on gemini_ready even if a background beacon keeps tab.status="loading"
+      const readyToProbe =
+        tab.status === "complete"
+          ? now - lastReadyProbeAt >= 600
+          : now - geminiReadySince >= 1500 && now - lastReadyProbeAt >= 1500;
+      if (readyToProbe) {
+        lastReadyProbeAt = now;
+        const left = Math.max(1500, deadline - Date.now());
+        const probed = await probeAuthRecoveryTabTokens(tabId, authSlot, sourceLabel, left);
+        if (probed.ok) {
+          return { ok: true, entry: probed.entry, source: sourceLabel };
+        }
+        if (tab.status === "complete") {
+          completeReadyProbes += 1;
+          if (completeReadyProbes >= 3 && Date.now() + 1200 >= deadline) {
+            return {
+              ok: false,
+              status: "needs_login",
+              error:
+                "NEEDS_LOGIN: Silent tab reached Gemini but session cookies could not be refreshed for Service Worker.",
+            };
+          }
+        }
+      }
+    } else {
+      geminiReadySince = 0;
+      completeReadyProbes = 0;
+      if (tab.status === "complete") {
+        if (cls.kind === "interactive_login" || cls.kind === "transitional_unknown" || cls.kind === "slot_mismatch") {
+          if (stableKind !== cls.kind) {
+            stableKind = cls.kind;
+            stableSince = now;
+          }
+          const elapsedStable = now - stableSince;
+          if (cls.kind === "interactive_login" && elapsedStable >= 1200) {
+            return {
+              ok: false,
+              status: "needs_login",
+              error: "NEEDS_LOGIN: Google session requires manual sign-in in the browser.",
+            };
+          }
+          if (cls.kind === "transitional_unknown" && elapsedStable >= 2500) {
+            return {
+              ok: false,
+              status: "needs_login",
+              error: "NEEDS_LOGIN: Google redirected to accounts.google.com and requires manual sign-in.",
+            };
+          }
+          if (cls.kind === "slot_mismatch" && elapsedStable >= 1000) {
+            return {
+              ok: false,
+              status: "needs_login",
+              error: `NEEDS_LOGIN: Google account slot /u/${authSlot} is not signed in (redirected to ${formatSlotLabel(cls.actualSlot)}).`,
+            };
+          }
+        } else {
+          stableKind = null;
+        }
+      } else {
+        stableKind = null;
+      }
+    }
+
+    await new Promise((r) => setTimeout(r, Math.min(250, Math.max(20, deadline - Date.now()))));
+  }
+
+  const finalCls = classifyAuthRefreshTabUrl(lastUrl, authSlot);
+  if (finalCls.kind === "gemini_ready" || finalCls.kind === "transitional") {
+    const finalProbe = await probeAuthRecoveryTabTokens(tabId, authSlot, sourceLabel, 4000).catch(() => ({ ok: false }));
+    if (finalProbe.ok) {
+      return { ok: true, entry: finalProbe.entry, source: sourceLabel };
+    }
+  }
+  const timedOutStatus =
+    finalCls.kind === "verification"
+      ? "needs_human_verification"
+      : finalCls.kind === "interactive_login" ||
+          finalCls.kind === "transitional_unknown" ||
+          finalCls.kind === "slot_mismatch"
+        ? "needs_login"
+        : "error";
+  return {
+    ok: false,
+    status: timedOutStatus,
+    error: `NEEDS_LOGIN: Timed out after ${timeoutMs}ms waiting to refresh Google session.`,
+  };
+}
+
+async function recoverSessionViaSilentTab(authSlot, options = {}) {
+  if (
+    typeof chrome.tabs?.create !== "function" ||
+    typeof chrome.tabs?.get !== "function" ||
+    typeof chrome.tabs?.remove !== "function" ||
+    typeof chrome.scripting?.executeScript !== "function"
+  ) {
+    return { ok: false, unsupported: true };
+  }
+
+  let targetWindowId;
+  if (typeof chrome.windows?.getAll === "function") {
+    const normalWins = await chrome.windows.getAll({ windowTypes: ["normal"] }).catch(() => []);
+    if (!normalWins || normalWins.length === 0) {
+      return {
+        ok: false,
+        status: "needs_login",
+        error: "NEEDS_LOGIN: No open browser window found to silently refresh Google session.",
+      };
+    }
+    const chosen =
+      normalWins.find((w) => w.focused) ||
+      normalWins.find((w) => w.state !== "minimized") ||
+      normalWins[0];
+    targetWindowId = chosen?.id;
+  }
+
+  const targetUrl = withManagedBootstrapHash(buildAppBaseUrl(authSlot > 0 ? String(authSlot) : ""));
+  let createdTab;
+  try {
+    createdTab = await chrome.tabs.create({
+      url: targetUrl,
+      active: false,
+      ...(Number.isInteger(targetWindowId) ? { windowId: targetWindowId } : {}),
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      status: "error",
+      error: `NEEDS_LOGIN: Failed to open silent auth refresh tab (${err instanceof Error ? err.message : String(err)}).`,
+    };
+  }
+  if (!createdTab || !Number.isInteger(createdTab.id)) {
+    return { ok: false, status: "error", error: "NEEDS_LOGIN: Failed to obtain silent auth refresh tab ID." };
+  }
+
+  const tabId = createdTab.id;
+  activeAuthRefreshTabIds.add(tabId);
+  await trackTempAuthTabId(tabId, true);
+  try {
+    return await waitForTabAuthRecovery(tabId, authSlot, {
+      timeoutMs: options.timeoutMs ?? AUTH_TAB_REFRESH_TIMEOUT_MS,
+      sourceLabel: "silent_tab",
+    });
+  } finally {
+    activeAuthRefreshTabIds.delete(tabId);
+    const currentTab = await chrome.tabs.get(tabId).catch(() => null);
+    if (currentTab && !currentTab.active) {
+      await chrome.tabs.remove(tabId).catch(() => {});
+    }
+    await trackTempAuthTabId(tabId, false);
+  }
+}
+
+async function recoverSessionTokens(authSlot, options = {}) {
+  await hydrateSlotAuthMeta();
+  const key = String(authSlot);
+  const mode = options.mode === "manual" ? "manual" : "auto";
+  const staleXsrf = typeof options.staleXsrf === "string" ? options.staleXsrf : "";
+  const staleAt = Number.isFinite(options.staleAt) ? options.staleAt : 0;
+  const preferredTabId = Number.isInteger(options.preferredTabId) ? options.preferredTabId : null;
+  const reloadPreferredTab = Boolean(options.reloadPreferredTab);
+  const allowTabRefresh = options.allowTabRefresh !== false;
+  const verifyUsage = Boolean(options.verifyUsage);
+  const skipDirectTier = Boolean(options.skipDirectTier);
+  const throwOnFailure = options.throwOnFailure !== false;
+
+  if (mode === "auto") {
+    const cached = appTokenCache.get(key);
+    const now = Date.now();
+    if (
+      cached?.xsrf &&
+      now - cached.at < APP_TOKEN_TTL_MS &&
+      ((staleAt > 0 && cached.at > staleAt) ||
+        (staleXsrf && cached.xsrf !== staleXsrf && now - cached.at < 30_000))
+    ) {
+      return {
+        ok: true,
+        entry: cached,
+        source: cached.source || "cache_reused",
+        reusedFresh: true,
+        tokenStatus: await buildPublicTokenStatus(authSlot),
+      };
+    }
+  }
+
+  const existingRecovery = inFlightSessionRecoveries.get(key);
+  if (existingRecovery) {
+    if (!reloadPreferredTab) {
+      const shared = await existingRecovery;
+      if (!shared.ok && throwOnFailure) {
+        throw new Error(shared.error || "NEEDS_LOGIN: Google session is not signed in or expired in Chrome.");
+      }
+      return shared;
+    }
+    await existingRecovery.catch(() => {});
+  }
+
+  const runRecovery = (async () => {
+    const recoveryStartedAt = Date.now();
+    const prevMeta = getSlotAuthMetaSync(authSlot);
+    if (mode === "manual") {
+      updateSlotAuthMeta(authSlot, { cooldownUntil: 0, status: "refreshing" });
+    } else {
+      updateSlotAuthMeta(authSlot, { status: "refreshing" });
+    }
+
+    let outcome = null;
+
+    if (reloadPreferredTab && Number.isInteger(preferredTabId) && typeof chrome.tabs?.reload === "function") {
+      const targetTab = await chrome.tabs.get(preferredTabId).catch(() => null);
+      if (targetTab && isGeminiOrigin(targetTab.url || "")) {
+        invalidateAppTokenCache(authSlot);
+        usageCache.delete(key);
+        await chrome.tabs.reload(preferredTabId);
+        await new Promise((r) => setTimeout(r, 300));
+        outcome = await waitForTabAuthRecovery(preferredTabId, authSlot, {
+          timeoutMs: AUTH_TAB_MANUAL_TIMEOUT_MS,
+          sourceLabel: "page_reload",
+        });
+      }
+    }
+
+    if (!outcome) {
+      invalidateAppTokenCache(authSlot);
+      usageCache.delete(key);
+
+      // Tier 1: Direct zero-tab GET /app
+      if (!skipDirectTier) {
+        try {
+          const entry = await directFetchAppBootstrapTokens(authSlot, {
+            timeoutMs: options.directTimeoutMs ?? 12_000,
+            source: mode === "manual" ? "manual_direct" : "direct_fetch",
+          });
+          outcome = { ok: true, entry, source: entry.source };
+        } catch (err) {
+          const code = err?.authCode;
+          if (code && code !== "AUTH_REJECTED" && code !== "MISSING_XSRF") {
+            outcome = {
+              ok: false,
+              status: "error",
+              error: err instanceof Error ? err.message : String(err),
+            };
+          } else {
+            outcome = {
+              ok: false,
+              status: "needs_login",
+              error: err instanceof Error ? err.message : String(err),
+            };
+          }
+        }
+      }
+
+      // Tier 2: Existing matching Gemini tab same-origin fetch (also runs after Tier 1 timeout/transient error)
+      if (!outcome?.ok && outcome?.status !== "needs_human_verification") {
+        const candidateTabs = await findMatchingGeminiTabs(authSlot, preferredTabId);
+        for (const tab of candidateTabs.slice(0, 2)) {
+          const tabRes = await extractTokensFromGeminiTab(tab.id, authSlot, {
+            tryFetch: true,
+            timeoutMs: 6_000,
+            source: "tab_fetch",
+          });
+          if (tabRes.ok && tabRes.entry) {
+            outcome = { ok: true, entry: tabRes.entry, source: "tab_fetch" };
+            break;
+          }
+        }
+      }
+
+      // Tier 3: Silent background tab navigation for Google PassiveLogin / RotateCookies
+      const now = Date.now();
+      const inCooldown = mode === "auto" && (prevMeta.cooldownUntil || 0) > now;
+      if (!outcome?.ok && outcome?.status !== "needs_human_verification" && allowTabRefresh && !inCooldown) {
+        const silentRes = await recoverSessionViaSilentTab(authSlot, {
+          timeoutMs: mode === "manual" ? AUTH_TAB_MANUAL_TIMEOUT_MS : AUTH_TAB_REFRESH_TIMEOUT_MS,
+        });
+        if (silentRes.ok && silentRes.entry) {
+          outcome = { ok: true, entry: silentRes.entry, source: "silent_tab" };
+        } else if (!silentRes.unsupported) {
+          outcome = silentRes;
+        }
+      }
+    }
+
+    if (outcome?.ok && outcome.entry) {
+      usageCache.delete(key);
+      if (mode === "auto") {
+        const cur = getSlotAuthMetaSync(authSlot);
+        updateSlotAuthMeta(authSlot, {
+          lastAutoRefreshAt: Date.now(),
+          autoRefreshCount: (cur.autoRefreshCount || 0) + 1,
+        });
+      }
+      let usage = null;
+      if (verifyUsage) {
+        usage = await fetchGeminiUsage({
+          authUser: String(authSlot),
+          forceRefresh: true,
+          skipAuthRecovery: true,
+        }).catch(() => null);
+      }
+      const tokenStatus = await buildPublicTokenStatus(authSlot);
+      return {
+        ok: true,
+        entry: outcome.entry,
+        source: outcome.source || outcome.entry.source || "direct_fetch",
+        tokenStatus,
+        ...(usage ? { usage } : {}),
+      };
+    }
+
+    // Check if passive auto_tab_capture healed the slot while recovery was running
+    const capturedDuringRecovery = appTokenCache.get(key);
+    if (capturedDuringRecovery?.xsrf && capturedDuringRecovery.at >= recoveryStartedAt) {
+      const tokenStatus = await buildPublicTokenStatus(authSlot);
+      return {
+        ok: true,
+        entry: capturedDuringRecovery,
+        source: capturedDuringRecovery.source || "auto_tab_capture",
+        tokenStatus,
+      };
+    }
+
+    const failStatus = outcome?.status || "needs_login";
+    const failError =
+      outcome?.error || "NEEDS_LOGIN: Google session is not signed in or expired in Chrome.";
+    const now = Date.now();
+    const cooldownMs =
+      failStatus === "needs_login" || failStatus === "needs_human_verification"
+        ? RECOVERY_FAILURE_COOLDOWN_MS
+        : 15_000;
+    updateSlotAuthMeta(authSlot, {
+      status: failStatus,
+      lastError: failError,
+      lastFailureAt: now,
+      cooldownUntil: now + cooldownMs,
+    });
+    if (failStatus === "needs_human_verification") {
+      await updateBadge("gate_warning").catch(() => {});
+    } else if (failStatus === "needs_login") {
+      await updateBadge("login_warning").catch(() => {});
+    }
+    const tokenStatus = await buildPublicTokenStatus(authSlot);
+    return {
+      ok: false,
+      status: failStatus,
+      error: failError,
+      tokenStatus,
+    };
+  })();
+
+  inFlightSessionRecoveries.set(key, runRecovery);
+  try {
+    const result = await runRecovery;
+    if (!result.ok && throwOnFailure) {
+      throw new Error(result.error || "NEEDS_LOGIN: Google session is not signed in or expired in Chrome.");
+    }
+    return result;
+  } finally {
+    if (inFlightSessionRecoveries.get(key) === runRecovery) {
+      inFlightSessionRecoveries.delete(key);
+    }
+  }
+}
+
+async function fetchAppBootstrapTokens(authSlot, forceRefresh = false, options = {}) {
   const key = String(authSlot);
   const now = Date.now();
   const cached = appTokenCache.get(key);
@@ -1239,67 +2215,34 @@ async function fetchAppBootstrapTokens(authSlot, forceRefresh = false) {
   }
 
   const existingPromise = inFlightTokenFetches.get(key);
-  if (existingPromise) {
+  if (!forceRefresh && existingPromise) {
     return existingPromise;
   }
 
   const fetchPromise = (async () => {
-    const base = authSlot > 0 ? `https://gemini.google.com/u/${authSlot}` : "https://gemini.google.com";
-    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-    const timer = controller
-      ? setTimeout(
-          () => controller.abort(new Error("FAST_TIMEOUT: Gemini /app bootstrap timed out after 15000ms.")),
-          15_000,
-        )
-      : null;
-    let res;
     try {
-      res = await fetch(`${base}/app`, {
-        method: "GET",
-        credentials: "include",
-        redirect: "manual",
-        headers: { Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" },
-        ...(controller ? { signal: controller.signal } : {}),
+      return await directFetchAppBootstrapTokens(authSlot, {
+        source: forceRefresh ? "direct_fetch" : "direct_fetch",
       });
     } catch (err) {
-      const reason = controller?.signal?.reason;
-      if (reason instanceof Error) throw reason;
-      if (err && (err.name === "AbortError" || /aborted/i.test(String(err.message || "")))) {
-        throw new Error("FAST_TIMEOUT: Gemini /app bootstrap aborted after 15000ms.");
+      if (
+        options.allowRecovery !== false &&
+        (err?.authCode === "AUTH_REJECTED" || err?.authCode === "MISSING_XSRF")
+      ) {
+        const rec = await recoverSessionTokens(authSlot, {
+          mode: "auto",
+          reason: "bootstrap_expired",
+          skipDirectTier: true,
+          allowTabRefresh: options.allowTabRefresh !== false,
+          throwOnFailure: false,
+        });
+        if (rec.ok && rec.entry) {
+          return rec.entry;
+        }
+        throw new Error(rec.error || (err instanceof Error ? err.message : String(err)));
       }
       throw err;
-    } finally {
-      if (timer) clearTimeout(timer);
     }
-    if (
-      res.type === "opaqueredirect" ||
-      (res.status >= 300 && res.status < 400) ||
-      res.status === 401 ||
-      res.status === 403
-    ) {
-      throw new Error("NEEDS_LOGIN: Google session is not signed in or expired in Chrome.");
-    }
-    if (!res.ok) {
-      throw new Error(`FAST_PROTOCOL_MISMATCH: Gemini /app bootstrap returned HTTP ${res.status}.`);
-    }
-    const html = await res.text();
-    const xsrfMatch = SNLM0E_RE.exec(html);
-    if (!xsrfMatch?.[1]) {
-      throw new Error("NEEDS_LOGIN: Could not extract SNlM0e XSRF token from Gemini /app.");
-    }
-    const blMatch = CFB2H_RE.exec(html);
-    const bl = blMatch?.[1] && BL_VALUE_RE.test(blMatch[1]) ? blMatch[1] : cached?.bl || DEFAULT_BL;
-    const skillsPushId = KNDNFF_RE.exec(html)?.[1] || cached?.skillsPushId || DEFAULT_SKILLS_PUSH_ID;
-    const clientPctx = YLRO7B_RE.exec(html)?.[1] || cached?.clientPctx || "";
-    const entry = { at: Date.now(), xsrf: xsrfMatch[1], bl, skillsPushId, clientPctx };
-    appTokenCache.set(key, entry);
-    if (chrome.storage?.session?.set) {
-      const prev = await chrome.storage.session.get(["appTokenCache"]).catch(() => ({}));
-      await chrome.storage.session
-        .set({ appTokenCache: { ...(prev?.appTokenCache || {}), [key]: entry } })
-        .catch(() => {});
-    }
-    return entry;
   })();
 
   inFlightTokenFetches.set(key, fetchPromise);
@@ -1318,69 +2261,82 @@ async function uploadFastAttachment(authSlot, file, timeoutMs = 30_000, parentSi
   }
   const bytes = base64ToUint8Array(file.base64);
   const blob = new Blob([bytes], { type: file.mimeType || "application/octet-stream" });
-  const form = new FormData();
-  form.append("file", blob, file.name);
+  const deadline = Date.now() + timeoutMs;
 
-  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-  const onParentAbort = () =>
-    controller?.abort(parentSignal?.reason || new Error("UPLOAD_ABORTED: Parent job cancelled."));
-  if (parentSignal) {
-    if (parentSignal.aborted) {
-      onParentAbort();
-    } else if (typeof parentSignal.addEventListener === "function") {
-      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const form = new FormData();
+    form.append("file", blob, file.name);
+    const remainingMs = Math.max(2_000, deadline - Date.now());
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const onParentAbort = () =>
+      controller?.abort(parentSignal?.reason || new Error("UPLOAD_ABORTED: Parent job cancelled."));
+    if (parentSignal) {
+      if (parentSignal.aborted) {
+        onParentAbort();
+      } else if (typeof parentSignal.addEventListener === "function") {
+        parentSignal.addEventListener("abort", onParentAbort, { once: true });
+      }
+    }
+    const timer = controller
+      ? setTimeout(
+          () => controller.abort(new Error(`UPLOAD_TIMEOUT: Attachment "${file.name}" upload exceeded ${timeoutMs}ms.`)),
+          remainingMs,
+        )
+      : null;
+    try {
+      const res = await fetch("https://content-push.googleapis.com/upload/", {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "Push-ID": "feeds/mcudyrk2a4khkz",
+          ...(authSlot > 0 ? { "X-Goog-AuthUser": String(authSlot) } : {}),
+        },
+        body: form,
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (isAuthRejectionResponse(res)) {
+        if (attempt === 0 && !parentSignal?.aborted) {
+          const rec = await recoverSessionTokens(authSlot, {
+            mode: "auto",
+            reason: "attachment_upload_auth_rejected",
+            throwOnFailure: false,
+          });
+          if (rec.ok) continue;
+        }
+        throw new Error("NEEDS_LOGIN: Google session rejected attachment upload.");
+      }
+      if (!res.ok) {
+        throw new Error(`FAST_UPLOAD_FALLBACK: content-push returned HTTP ${res.status}.`);
+      }
+      const uploadPath = (await res.text()).trim();
+      if (!uploadPath.startsWith("/contrib_service/")) {
+        throw new Error(`FAST_UPLOAD_FALLBACK: Unexpected content-push response (${uploadPath.slice(0, 80)}).`);
+      }
+      return {
+        uploadPath,
+        name: file.name,
+        mimeType: file.mimeType || "application/octet-stream",
+      };
+    } catch (err) {
+      if (parentSignal?.aborted) {
+        throw err;
+      }
+      const reason = controller?.signal?.reason;
+      const reasonMsg =
+        reason instanceof Error ? reason.message : typeof reason === "string" && reason ? reason : "";
+      const msg = reasonMsg || (err instanceof Error ? err.message : String(err));
+      if (msg.startsWith("NEEDS_LOGIN:") || msg.startsWith("FAST_UPLOAD_FALLBACK:")) {
+        throw new Error(msg);
+      }
+      throw new Error(`FAST_UPLOAD_FALLBACK: ${msg}`);
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (parentSignal && typeof parentSignal.removeEventListener === "function") {
+        parentSignal.removeEventListener("abort", onParentAbort);
+      }
     }
   }
-  const timer = controller
-    ? setTimeout(
-        () => controller.abort(new Error(`UPLOAD_TIMEOUT: Attachment "${file.name}" upload exceeded ${timeoutMs}ms.`)),
-        timeoutMs,
-      )
-    : null;
-  try {
-    const res = await fetch("https://content-push.googleapis.com/upload/", {
-      method: "POST",
-      credentials: "include",
-      headers: {
-        "Push-ID": "feeds/mcudyrk2a4khkz",
-        ...(authSlot > 0 ? { "X-Goog-AuthUser": String(authSlot) } : {}),
-      },
-      body: form,
-      ...(controller ? { signal: controller.signal } : {}),
-    });
-    if (res.status === 401 || res.status === 403) {
-      throw new Error("NEEDS_LOGIN: Google session rejected attachment upload.");
-    }
-    if (!res.ok) {
-      throw new Error(`FAST_UPLOAD_FALLBACK: content-push returned HTTP ${res.status}.`);
-    }
-    const uploadPath = (await res.text()).trim();
-    if (!uploadPath.startsWith("/contrib_service/")) {
-      throw new Error(`FAST_UPLOAD_FALLBACK: Unexpected content-push response (${uploadPath.slice(0, 80)}).`);
-    }
-    return {
-      uploadPath,
-      name: file.name,
-      mimeType: file.mimeType || "application/octet-stream",
-    };
-  } catch (err) {
-    if (parentSignal?.aborted) {
-      throw err;
-    }
-    const reason = controller?.signal?.reason;
-    const reasonMsg =
-      reason instanceof Error ? reason.message : typeof reason === "string" && reason ? reason : "";
-    const msg = reasonMsg || (err instanceof Error ? err.message : String(err));
-    if (msg.startsWith("NEEDS_LOGIN:") || msg.startsWith("FAST_UPLOAD_FALLBACK:")) {
-      throw new Error(msg);
-    }
-    throw new Error(`FAST_UPLOAD_FALLBACK: ${msg}`);
-  } finally {
-    if (timer) clearTimeout(timer);
-    if (parentSignal && typeof parentSignal.removeEventListener === "function") {
-      parentSignal.removeEventListener("abort", onParentAbort);
-    }
-  }
+  throw new Error("NEEDS_LOGIN: Google session rejected attachment upload.");
 }
 
 function getJspbField(container, index) {
@@ -1468,50 +2424,65 @@ function uint8ArrayToBase64(bytes) {
   return btoa(bin);
 }
 
-async function fetchGeneratedImagesZeroTab(rawImages, parentSignal = null) {
+async function fetchGeneratedImagesZeroTab(rawImages, parentSignal = null, authSlot = 0) {
   if (!Array.isArray(rawImages) || rawImages.length === 0) return [];
   const limited = rawImages.slice(0, 4);
   return Promise.all(
     limited.map(async (img) => {
       try {
-        const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-        const onParentAbort = () => controller?.abort();
-        if (parentSignal) {
-          if (parentSignal.aborted) controller?.abort();
-          else if (typeof parentSignal.addEventListener === "function") {
-            parentSignal.addEventListener("abort", onParentAbort, { once: true });
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+          const onParentAbort = () => controller?.abort();
+          if (parentSignal) {
+            if (parentSignal.aborted) controller?.abort();
+            else if (typeof parentSignal.addEventListener === "function") {
+              parentSignal.addEventListener("abort", onParentAbort, { once: true });
+            }
           }
-        }
-        const timer = controller ? setTimeout(() => controller.abort(), 20_000) : null;
-        let res;
-        try {
-          res = await fetch(img.url, {
-            method: "GET",
-            credentials: "include",
-            ...(controller ? { signal: controller.signal } : {}),
-          });
-        } finally {
-          if (timer) clearTimeout(timer);
-          if (parentSignal && typeof parentSignal.removeEventListener === "function") {
-            parentSignal.removeEventListener("abort", onParentAbort);
+          const timer = controller ? setTimeout(() => controller.abort(), 20_000) : null;
+          let res;
+          try {
+            res = await fetch(img.url, {
+              method: "GET",
+              credentials: "include",
+              ...(controller ? { signal: controller.signal } : {}),
+            });
+          } finally {
+            if (timer) clearTimeout(timer);
+            if (parentSignal && typeof parentSignal.removeEventListener === "function") {
+              parentSignal.removeEventListener("abort", onParentAbort);
+            }
           }
+          if (
+            attempt === 0 &&
+            !parentSignal?.aborted &&
+            (res.type === "opaqueredirect" || res.status === 401 || res.status === 403)
+          ) {
+            const rec = await recoverSessionTokens(authSlot, {
+              mode: "auto",
+              reason: "image_download_auth_rejected",
+              throwOnFailure: false,
+            });
+            if (rec.ok) continue;
+          }
+          if (!res.ok) {
+            return { url: img.url, alt: img.alt, width: 0, height: 0, extractionError: `HTTP ${res.status}` };
+          }
+          const buf = new Uint8Array(await res.arrayBuffer());
+          if (buf.byteLength === 0 || buf.byteLength > 8 * 1024 * 1024) {
+            return { url: img.url, alt: img.alt, width: 0, height: 0, extractionError: "image_size_out_of_bounds" };
+          }
+          const ct = (res.headers?.get?.("content-type") || "").split(";")[0].trim().toLowerCase();
+          return {
+            url: img.url,
+            alt: img.alt || undefined,
+            width: 0,
+            height: 0,
+            ...(ct.startsWith("image/") ? { mimeType: ct } : {}),
+            base64: uint8ArrayToBase64(buf),
+          };
         }
-        if (!res.ok) {
-          return { url: img.url, alt: img.alt, width: 0, height: 0, extractionError: `HTTP ${res.status}` };
-        }
-        const buf = new Uint8Array(await res.arrayBuffer());
-        if (buf.byteLength === 0 || buf.byteLength > 8 * 1024 * 1024) {
-          return { url: img.url, alt: img.alt, width: 0, height: 0, extractionError: "image_size_out_of_bounds" };
-        }
-        const ct = (res.headers?.get?.("content-type") || "").split(";")[0].trim().toLowerCase();
-        return {
-          url: img.url,
-          alt: img.alt || undefined,
-          width: 0,
-          height: 0,
-          ...(ct.startsWith("image/") ? { mimeType: ct } : {}),
-          base64: uint8ArrayToBase64(buf),
-        };
+        return { url: img.url, alt: img.alt, width: 0, height: 0, extractionError: "auth_rejected" };
       } catch (err) {
         return {
           url: img.url,
@@ -2043,8 +3014,10 @@ async function readAndParseStreamWithIdleTimeout(res, controller, idleTimeoutMs,
 async function batchExecute(authSlot, rpcs) {
   const base = authSlot > 0 ? `https://gemini.google.com/u/${authSlot}` : "https://gemini.google.com";
   const rpcIds = Array.from(new Set(rpcs.map((r) => r.rpcid))).join(",");
+  let preloadedTokens = null;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const tokens = await fetchAppBootstrapTokens(authSlot, attempt > 0);
+    const tokens = preloadedTokens ?? (await fetchAppBootstrapTokens(authSlot, attempt > 0));
+    preloadedTokens = null;
     const reqId = nextFastReqId();
     const url = `${base}/_/BardChatUi/data/batchexecute?rpcids=${encodeURIComponent(rpcIds)}&source-path=%2Fapp&bl=${encodeURIComponent(tokens.bl)}&hl=en&_reqid=${reqId}&rt=c`;
     const envelope = [rpcs.map((r) => [r.rpcid, r.payload, null, r.identifier || "generic"])];
@@ -2053,6 +3026,7 @@ async function batchExecute(authSlot, rpcs) {
     const timer = controller ? setTimeout(() => controller.abort(), 15_000) : null;
     let res;
     let text = "";
+    let authRejected = false;
     try {
       res = await fetch(url, {
         method: "POST",
@@ -2069,18 +3043,30 @@ async function batchExecute(authSlot, rpcs) {
         body: form.toString(),
         ...(controller ? { signal: controller.signal } : {}),
       });
-      if (
-        res.type === "opaqueredirect" ||
-        (res.status >= 300 && res.status < 400) ||
-        res.status === 401 ||
-        res.status === 403
-      ) {
-        invalidateAppTokenCache(authSlot);
-        throw new Error("NEEDS_LOGIN: Google session expired during batchexecute.");
+      if (isAuthRejectionResponse(res)) {
+        authRejected = true;
+      } else {
+        text = await res.text();
       }
-      text = await res.text();
     } finally {
       if (timer) clearTimeout(timer);
+    }
+    if (authRejected) {
+      invalidateAppTokenCache(authSlot);
+      if (attempt === 0) {
+        const rec = await recoverSessionTokens(authSlot, {
+          mode: "auto",
+          reason: "batchexecute_auth_rejected",
+          staleXsrf: tokens.xsrf,
+          staleAt: tokens.at,
+          throwOnFailure: false,
+        });
+        if (rec.ok && rec.entry) {
+          preloadedTokens = rec.entry;
+          continue;
+        }
+      }
+      throw new Error("NEEDS_LOGIN: Google session expired during batchexecute.");
     }
     if (res.status === 400 && attempt === 0) {
       invalidateAppTokenCache(authSlot);
@@ -2091,6 +3077,7 @@ async function batchExecute(authSlot, rpcs) {
       throw new Error(`batchexecute(${rpcIds}) returned HTTP ${res.status}${snippet ? `: ${snippet}` : "."}`);
     }
     const parts = [];
+    let sessionRejectedCode7 = false;
     for (const rawLine of text.split("\n")) {
       const line = rawLine.trim();
       if (!line.startsWith("[[")) continue;
@@ -2114,7 +3101,8 @@ async function batchExecute(authSlot, rpcs) {
         }
         if (row[0] !== "wrb.fr") continue;
         if (row[5]?.[0] === 7) {
-          throw new Error("NEEDS_LOGIN: batchexecute rejected session (code 7).");
+          sessionRejectedCode7 = true;
+          break;
         }
         if (Array.isArray(row[5]) && row[5].length > 0) {
           parts.push({ rpcid: row[1], identifier, error: JSON.stringify(row[5]), errorCode: row[5][0] });
@@ -2127,6 +3115,24 @@ async function batchExecute(authSlot, rpcs) {
           // ignore malformed inner JSON
         }
       }
+      if (sessionRejectedCode7) break;
+    }
+    if (sessionRejectedCode7) {
+      invalidateAppTokenCache(authSlot);
+      if (attempt === 0) {
+        const rec = await recoverSessionTokens(authSlot, {
+          mode: "auto",
+          reason: "batchexecute_code_7",
+          staleXsrf: tokens.xsrf,
+          staleAt: tokens.at,
+          throwOnFailure: false,
+        });
+        if (rec.ok && rec.entry) {
+          preloadedTokens = rec.entry;
+          continue;
+        }
+      }
+      throw new Error("NEEDS_LOGIN: batchexecute rejected session (code 7).");
     }
     if (attempt === 0 && parts.some((part) => part.error && /xsrf|48448350/i.test(part.error))) {
       invalidateAppTokenCache(authSlot);
@@ -2351,83 +3357,105 @@ async function fetchWithSkillTimeout(url, options, timeoutMs, label) {
   }
 }
 
-function isAuthRejectionResponse(res) {
-  return (
-    res.type === "opaqueredirect" ||
-    (res.status >= 300 && res.status < 400) ||
-    res.status === 401 ||
-    res.status === 403
-  );
-}
-
 async function uploadSkillZipToScotty(authSlot, kebabName, zipBytes) {
-  const tokens = await fetchAppBootstrapTokens(authSlot, false);
-  const startHeaders = {
-    "Push-ID": tokens.skillsPushId || DEFAULT_SKILLS_PUSH_ID,
-    "X-Tenant-Id": "agent_skills",
-    ...(tokens.clientPctx ? { "X-Client-Pctx": tokens.clientPctx } : {}),
-    ...(authSlot > 0 ? { "X-Goog-AuthUser": String(authSlot) } : {}),
-    "X-Goog-Upload-Protocol": "resumable",
-    "X-Goog-Upload-Command": "start",
-    "X-Goog-Upload-Header-Content-Length": String(zipBytes.byteLength),
-    "X-Goog-Upload-Header-Content-Type": "application/zip",
-    "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
-  };
-  const startRes = await fetchWithSkillTimeout(
-    "https://content-push.googleapis.com/upload/",
-    {
-      method: "POST",
-      credentials: "include",
-      headers: startHeaders,
-      body: `File name: ${kebabName}.zip`,
-    },
-    15_000,
-    "Scotty skill upload start",
-  );
-  if (isAuthRejectionResponse(startRes)) {
-    invalidateAppTokenCache(authSlot);
-    throw new Error("NEEDS_LOGIN: Google session rejected skill ZIP upload.");
-  }
-  const uploadUrl =
-    startRes.headers?.get?.("x-goog-upload-url") ||
-    startRes.headers?.get?.("X-Goog-Upload-URL") ||
-    "";
-  if (!uploadUrl) {
-    const startText = (await startRes.text().catch(() => "")).trim();
-    if (startRes.ok && startText && !startText.startsWith("<")) {
-      return startText;
-    }
-    throw new Error(
-      `FAST_SKILL_UPLOAD_FAILED: Missing x-goog-upload-url (HTTP ${startRes.status}): ${startText.slice(0, 200)}`,
-    );
-  }
-  const finRes = await fetchWithSkillTimeout(
-    uploadUrl,
-    {
-      method: "POST",
-      credentials: "include",
-      headers: {
-        "X-Goog-Upload-Command": "upload, finalize",
-        "X-Goog-Upload-Offset": "0",
-        "Content-Type": "application/zip",
-        ...(authSlot > 0 ? { "X-Goog-AuthUser": String(authSlot) } : {}),
+  let preloadedTokens = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const tokens = preloadedTokens ?? (await fetchAppBootstrapTokens(authSlot, attempt > 0));
+    preloadedTokens = null;
+    const startHeaders = {
+      "Push-ID": tokens.skillsPushId || DEFAULT_SKILLS_PUSH_ID,
+      "X-Tenant-Id": "agent_skills",
+      ...(tokens.clientPctx ? { "X-Client-Pctx": tokens.clientPctx } : {}),
+      ...(authSlot > 0 ? { "X-Goog-AuthUser": String(authSlot) } : {}),
+      "X-Goog-Upload-Protocol": "resumable",
+      "X-Goog-Upload-Command": "start",
+      "X-Goog-Upload-Header-Content-Length": String(zipBytes.byteLength),
+      "X-Goog-Upload-Header-Content-Type": "application/zip",
+      "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+    };
+    const startRes = await fetchWithSkillTimeout(
+      "https://content-push.googleapis.com/upload/",
+      {
+        method: "POST",
+        credentials: "include",
+        headers: startHeaders,
+        body: `File name: ${kebabName}.zip`,
       },
-      body: zipBytes,
-    },
-    15_000,
-    "Scotty skill upload finalize",
-  );
-  if (isAuthRejectionResponse(finRes)) {
-    invalidateAppTokenCache(authSlot);
-    throw new Error("NEEDS_LOGIN: Google session rejected skill ZIP finalize upload.");
-  }
-  const blobId = (await finRes.text().catch(() => "")).trim();
-  if (!finRes.ok || !blobId) {
-    throw new Error(
-      `FAST_SKILL_UPLOAD_FAILED: Finalize upload failed (HTTP ${finRes.status}): ${blobId.slice(0, 200)}`,
+      15_000,
+      "Scotty skill upload start",
     );
+    if (isAuthRejectionResponse(startRes)) {
+      invalidateAppTokenCache(authSlot);
+      if (attempt === 0) {
+        const rec = await recoverSessionTokens(authSlot, {
+          mode: "auto",
+          reason: "skill_upload_start_auth_rejected",
+          staleXsrf: tokens.xsrf,
+          staleAt: tokens.at,
+          throwOnFailure: false,
+        });
+        if (rec.ok && rec.entry) {
+          preloadedTokens = rec.entry;
+          continue;
+        }
+      }
+      throw new Error("NEEDS_LOGIN: Google session rejected skill ZIP upload.");
+    }
+    const uploadUrl =
+      startRes.headers?.get?.("x-goog-upload-url") ||
+      startRes.headers?.get?.("X-Goog-Upload-URL") ||
+      "";
+    if (!uploadUrl) {
+      const startText = (await startRes.text().catch(() => "")).trim();
+      if (startRes.ok && startText && !startText.startsWith("<")) {
+        return startText;
+      }
+      throw new Error(
+        `FAST_SKILL_UPLOAD_FAILED: Missing x-goog-upload-url (HTTP ${startRes.status}): ${startText.slice(0, 200)}`,
+      );
+    }
+    const finRes = await fetchWithSkillTimeout(
+      uploadUrl,
+      {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "X-Goog-Upload-Command": "upload, finalize",
+          "X-Goog-Upload-Offset": "0",
+          "Content-Type": "application/zip",
+          ...(authSlot > 0 ? { "X-Goog-AuthUser": String(authSlot) } : {}),
+        },
+        body: zipBytes,
+      },
+      15_000,
+      "Scotty skill upload finalize",
+    );
+    if (isAuthRejectionResponse(finRes)) {
+      invalidateAppTokenCache(authSlot);
+      if (attempt === 0) {
+        const rec = await recoverSessionTokens(authSlot, {
+          mode: "auto",
+          reason: "skill_upload_finalize_auth_rejected",
+          staleXsrf: tokens.xsrf,
+          staleAt: tokens.at,
+          throwOnFailure: false,
+        });
+        if (rec.ok && rec.entry) {
+          preloadedTokens = rec.entry;
+          continue;
+        }
+      }
+      throw new Error("NEEDS_LOGIN: Google session rejected skill ZIP finalize upload.");
+    }
+    const blobId = (await finRes.text().catch(() => "")).trim();
+    if (!finRes.ok || !blobId) {
+      throw new Error(
+        `FAST_SKILL_UPLOAD_FAILED: Finalize upload failed (HTTP ${finRes.status}): ${blobId.slice(0, 200)}`,
+      );
+    }
+    return blobId;
   }
-  return blobId;
+  throw new Error("NEEDS_LOGIN: Google session rejected skill ZIP upload.");
 }
 
 async function fastListGems(params = {}) {
@@ -2919,12 +3947,15 @@ function parseScheduledTaskRejection(errObj) {
   return null;
 }
 
-function resolveTaskModelId(modelInput) {
+function resolveTaskModelId(modelInput, accountTier = "pro") {
   if (typeof modelInput !== "string" || !modelInput.trim()) return undefined;
   const raw = modelInput.trim();
   if (/^[0-9a-f]{12,32}$/i.test(raw)) return raw;
   const lower = raw.toLowerCase();
-  if (lower.includes("carbon") || lower.includes("argon")) return FAST_MODEL_HEX.carbon;
+  const tier = normalizeAccountTier(accountTier);
+  if (lower.includes("carbon") || lower.includes("argon")) {
+    return tier === "ultra" ? FAST_MODEL_HEX.carbon : FAST_MODEL_HEX.neon;
+  }
   if (lower.includes("neon") || lower === "pro" || lower.includes("3.1 pro") || lower.includes("thinking")) return FAST_MODEL_HEX.neon;
   if (lower.includes("hydrogen") || lower === "fast") return FAST_MODEL_HEX.hydrogen;
   if (lower.includes("flash-lite") || lower.includes("flash lite")) return FAST_MODEL_HEX.flashLite;
@@ -3086,7 +4117,7 @@ function buildScheduledTaskSpec(params, base = null) {
     typeof params.languageCode === "string" && params.languageCode.trim()
       ? params.languageCode.trim()
       : "en";
-  const modelId = resolveTaskModelId(params.model) || base?.modelId;
+  const modelId = resolveTaskModelId(params.model, params.accountTier) || base?.modelId;
   const bQd = [
     params.conversationId
       ? toWireConversationId(params.conversationId)
@@ -3157,7 +4188,8 @@ async function fastManageTask(params = {}) {
   if (action === "create") {
     const prompt = typeof params.prompt === "string" ? params.prompt.trim() : "";
     if (!prompt) throw new Error("prompt is required for action='create'.");
-    const spec = buildScheduledTaskSpec(params, null);
+    const settings = await getSettings();
+    const spec = buildScheduledTaskSpec({ ...params, accountTier: settings.accountTier }, null);
     const payload = JSON.stringify([spec]);
     const parts = await batchExecute(authSlot, [{ rpcid: "Jba3ib", payload, identifier: "generic" }]);
     const errPart = parts.find((p) => p.error);
@@ -3593,15 +4625,14 @@ async function fastGenerate(params = {}, emitProgress = null) {
   const deferTemporaryDelete = Boolean(params.deferTemporaryDelete);
   const researchPlanAction = params.researchPlanAction === "pause" ? "pause" : "auto_confirm";
   const isConfirmingPlan = Boolean(params.confirmResearchPlan);
+  const settings = await getSettings();
   const effectiveModel =
     !params.model || /^(?:auto|gemini-auto)$/i.test(String(params.model).trim())
-      ? feature === "create_image"
-        ? "Neon"
-        : "Carbon"
+      ? "Neon"
       : params.model;
-  const mc = resolveFastModelConfig(effectiveModel);
+  const mc = resolveFastModelConfig(effectiveModel, { accountTier: settings.accountTier });
   const defaultTimeoutMs =
-    feature === "deep_research" ? 600_000 : mc.mode === 8 ? 420_000 : 180_000;
+    feature === "deep_research" ? 600_000 : mc.mode === 8 ? 420_000 : mc.mode === 3 ? 300_000 : 180_000;
   const timeoutMs = Math.min(900_000, Math.max(10_000, Number(params.timeoutMs) || defaultTimeoutMs));
   // Honor caller's exact timeoutMs (never silently inflate 180s to 360s).
   const hardTimeoutMs = timeoutMs;
@@ -3727,6 +4758,8 @@ async function fastGenerate(params = {}, emitProgress = null) {
     const isPaid = Boolean(
       mc.mode === 8 ||
         mc.mode === 3 ||
+        settings.accountTier === "pro" ||
+        settings.accountTier === "ultra" ||
         (tier && !/FREE|TIER1|UNSPECIFIED/i.test(String(tier))),
     );
 
@@ -3738,12 +4771,14 @@ async function fastGenerate(params = {}, emitProgress = null) {
       allowEmptyWithPlanOrArtifact = false,
       turnIdleTimeoutCapMs = 120_000,
     }) => {
+      let preloadedTokens = null;
       for (let attempt = 0; attempt < 2; attempt++) {
         if (jobEntry?.cancelled) {
           throw new Error("FAST_CANCELLED: Fast generation cancelled by caller.");
         }
         const remainingHardMs = Math.max(5_000, deadline - Date.now());
-        const tokens = await fetchAppBootstrapTokens(authSlot, attempt > 0);
+        const tokens = preloadedTokens ?? (await fetchAppBootstrapTokens(authSlot, attempt > 0));
+        preloadedTokens = null;
         const reqUUID = typeof crypto?.randomUUID === "function" ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`;
         const hdrUUID = typeof crypto?.randomUUID === "function" ? crypto.randomUUID() : `${Date.now()}-${Math.random()}-h`;
         const inner = new Array(FAST_INNER_SLOTS).fill(null);
@@ -3887,6 +4922,7 @@ async function fastGenerate(params = {}, emitProgress = null) {
             : null;
         let res;
         let parsed;
+        let streamAuthRejected = false;
         streamState = createStreamParseState();
         try {
           emitProgress?.({ stage: "requesting", elapsedMs: Date.now() - startedAt });
@@ -3915,24 +4951,19 @@ async function fastGenerate(params = {}, emitProgress = null) {
             clearInterval(waitingHeartbeat);
             waitingHeartbeat = null;
           }
-          if (
-            res.type === "opaqueredirect" ||
-            (res.status >= 300 && res.status < 400) ||
-            res.status === 401 ||
-            res.status === 403
-          ) {
-            invalidateAppTokenCache(authSlot);
-            throw new Error("NEEDS_LOGIN: Google session expired during StreamGenerate.");
-          }
-          if (res.status === 429) {
+          if (isAuthRejectionResponse(res)) {
+            await res.body?.cancel?.().catch(() => {});
+            streamAuthRejected = true;
+          } else if (res.status === 429) {
             try {
               await res.body?.cancel?.();
             } catch {
               // ignore
             }
             throw new Error("QUOTA_LIMITED: StreamGenerate returned HTTP 429 (rate limited).");
+          } else {
+            parsed = await readAndParseStreamWithIdleTimeout(res, controller, idleTimeoutMs, emitProgress, streamState);
           }
-          parsed = await readAndParseStreamWithIdleTimeout(res, controller, idleTimeoutMs, emitProgress, streamState);
         } catch (err) {
           if (jobEntry?.cancelled) {
             throw new Error("FAST_CANCELLED: Fast generation cancelled by caller.");
@@ -3986,6 +5017,25 @@ async function fastGenerate(params = {}, emitProgress = null) {
           if (jobController?.signal && typeof jobController.signal.removeEventListener === "function") {
             jobController.signal.removeEventListener("abort", onJobAbort);
           }
+        }
+
+        if (streamAuthRejected) {
+          invalidateAppTokenCache(authSlot);
+          if (attempt === 0 && !jobEntry?.cancelled) {
+            emitProgress?.({ stage: "refreshing_token", elapsedMs: Date.now() - startedAt });
+            const rec = await recoverSessionTokens(authSlot, {
+              mode: "auto",
+              reason: "stream_generate_auth_rejected",
+              staleXsrf: tokens.xsrf,
+              staleAt: tokens.at,
+              throwOnFailure: false,
+            });
+            if (rec.ok && rec.entry) {
+              preloadedTokens = rec.entry;
+              continue;
+            }
+          }
+          throw new Error("NEEDS_LOGIN: Google session expired during StreamGenerate.");
         }
 
         const turnCid = normalizeConversationId(parsed.cid);
@@ -4333,7 +5383,7 @@ async function fastGenerate(params = {}, emitProgress = null) {
 
     const images =
       params.fetchImages && parsed.generatedImages.length > 0
-        ? await fetchGeneratedImagesZeroTab(parsed.generatedImages, jobController?.signal ?? null)
+        ? await fetchGeneratedImagesZeroTab(parsed.generatedImages, jobController?.signal ?? null, authSlot)
         : parsed.generatedImages.map((img) => ({
             url: img.url,
             alt: img.alt || undefined,
@@ -4399,6 +5449,8 @@ async function handleRpcMethod(method, params, emitProgress = null) {
     (typeof method === "string" && method.startsWith("fast_")) ||
     method === "close_managed_tab" ||
     method === "get_usage" ||
+    method === "get_token_status" ||
+    method === "refresh_tokens" ||
     method === "cancel_fast_generate" ||
     method === "reload_extension";
   const slot = normalizeTabSlot(params?.tabSlot);
@@ -4452,6 +5504,34 @@ async function dispatchRpcMethod(method, params = {}, emitProgress = null) {
 
     case "get_usage": {
       return fetchGeminiUsage(params);
+    }
+
+    case "get_token_status": {
+      const authSlot = await resolveEffectiveAuthSlot(params);
+      return buildPublicTokenStatus(authSlot);
+    }
+
+    case "refresh_tokens": {
+      const authSlot = await resolveEffectiveAuthSlot(params);
+      const t0 = Date.now();
+      const rec = await recoverSessionTokens(authSlot, {
+        mode: "manual",
+        reason: "rpc_manual_refresh",
+        allowTabRefresh: params.allowTabRefresh !== false,
+        verifyUsage: Boolean(params.verifyUsage),
+        throwOnFailure: false,
+      });
+      return {
+        ok: Boolean(rec.ok),
+        status: rec.ok ? "valid" : rec.status || "needs_login",
+        source: rec.source || null,
+        authSlot,
+        slotLabel: formatSlotLabel(authSlot),
+        elapsedMs: Date.now() - t0,
+        ...(rec.error ? { error: rec.error } : {}),
+        tokenStatus: rec.tokenStatus,
+        ...(rec.usage ? { usage: rec.usage } : {}),
+      };
     }
 
     case "fast_generate": {
@@ -4666,8 +5746,9 @@ async function dispatchRpcMethod(method, params = {}, emitProgress = null) {
 
     case "reload_extension": {
       appTokenCache.clear();
+      slotAuthMeta.clear();
       usageCache.clear();
-      await chrome.storage?.session?.remove?.(["appTokenCache"]).catch(() => {});
+      await chrome.storage?.session?.remove?.(["appTokenCache", "slotAuthMeta"]).catch(() => {});
       if (chrome.runtime?.getURL) {
         await loadBundledLocalConfig(true).catch(() => {});
       }
@@ -4716,6 +5797,7 @@ function closeSocket() {
 }
 
 async function connectBridge() {
+  await reloadBundledLocalConfigIfChanged().catch(() => {});
   const settings = await getSettings();
   if (!settings.enabled || !settings.token) {
     closeSocket();
@@ -4857,6 +5939,21 @@ async function connectBridge() {
     socketAuthenticated = false;
     lastConnectionError = ev.reason || `Disconnected (code ${ev.code})`;
     void updateBadge(ev.code === 4001 || ev.code === 4003 ? "gate_warning" : "disconnected");
+    if (ev.code === 4003 && Date.now() - lastLocalConfigAutoReloadMs >= LOCAL_CONFIG_RELOAD_COOLDOWN_MS) {
+      lastLocalConfigAutoReloadMs = Date.now();
+      void reloadBundledLocalConfigIfChanged()
+        .then((res) => {
+          if (res?.updated) {
+            reconnectAttempt = 0;
+            if (reconnectTimer) {
+              clearTimeout(reconnectTimer);
+              reconnectTimer = null;
+            }
+            void connectBridge();
+          }
+        })
+        .catch(() => {});
+    }
     scheduleReconnect();
   });
 
@@ -4870,29 +5967,169 @@ async function connectBridge() {
 
 chrome.runtime.onInstalled.addListener(() => {
   chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 0.5 });
-  void connectBridge();
+  void reloadBundledLocalConfigIfChanged()
+    .catch(() => {})
+    .finally(() => {
+      void connectBridge();
+    });
 });
 
 chrome.runtime.onStartup.addListener(() => {
   chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 0.5 });
-  void connectBridge();
+  void reloadBundledLocalConfigIfChanged()
+    .catch(() => {})
+    .finally(() => {
+      void connectBridge();
+    });
 });
+
+async function maybeKeepaliveActiveSlotToken() {
+  if (!socketAuthenticated || inFlightRpcCount > 0) return;
+  await hydrateSlotAuthMeta();
+  const authSlot = await resolveEffectiveAuthSlot({});
+  const key = String(authSlot);
+  const meta = getSlotAuthMetaSync(authSlot);
+  if (
+    meta.status === "needs_login" ||
+    meta.status === "needs_human_verification" ||
+    meta.status === "refreshing" ||
+    inFlightSessionRecoveries.has(key)
+  ) {
+    return;
+  }
+  const now = Date.now();
+  const cached = await hydrateCachedTokenForSlot(authSlot);
+  if (cached && now - cached.at < TOKEN_KEEPALIVE_INTERVAL_MS && meta.status !== "error") return;
+  const lastAttempt = lastKeepaliveAttemptBySlot.get(key) || 0;
+  const retryIntervalMs = meta.status === "error" ? 60_000 : TOKEN_KEEPALIVE_INTERVAL_MS;
+  if (now - lastAttempt < retryIntervalMs) return;
+  if ((meta.cooldownUntil || 0) > now) return;
+  lastKeepaliveAttemptBySlot.set(key, now);
+
+  try {
+    await directFetchAppBootstrapTokens(authSlot, { timeoutMs: 15_000, source: "direct_fetch" });
+  } catch (err) {
+    if (
+      (err?.authCode === "AUTH_REJECTED" || err?.authCode === "MISSING_XSRF" || err?.authCode === "TIMEOUT") &&
+      meta.everSucceeded &&
+      (meta.cooldownUntil || 0) <= Date.now()
+    ) {
+      await recoverSessionTokens(authSlot, {
+        mode: "auto",
+        reason: "keepalive_expired",
+        skipDirectTier: true,
+        allowTabRefresh: true,
+        throwOnFailure: false,
+      }).catch(() => {});
+    }
+  }
+}
+
+async function detectActiveTabContext(configuredAuthSlot) {
+  const empty = {
+    isGeminiPage: false,
+    isGoogleLoginPage: false,
+    tabId: null,
+    authSlot: null,
+    slotLabel: null,
+    slotMismatch: false,
+  };
+  if (typeof chrome.tabs?.query !== "function") return empty;
+
+  let focusedWindowId = null;
+  if (typeof chrome.windows?.getAll === "function") {
+    const wins = await chrome.windows.getAll({ windowTypes: ["normal"] }).catch(() => []);
+    const focused = Array.isArray(wins) ? wins.find((w) => w.focused) : null;
+    if (focused && Number.isInteger(focused.id)) focusedWindowId = focused.id;
+  }
+
+  const pickActive = (tabs) => {
+    if (!Array.isArray(tabs)) return null;
+    const activeTabs = tabs.filter((t) => t && Boolean(t.active) && !activeAuthRefreshTabIds.has(t.id));
+    if (activeTabs.length === 0) return null;
+    if (Number.isInteger(focusedWindowId)) {
+      const inFocused = activeTabs.find((t) => t.windowId === focusedWindowId);
+      if (inFocused) return inFocused;
+    }
+    return activeTabs[0];
+  };
+
+  const geminiTabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" }).catch(() => []);
+  const activeGemini = pickActive(geminiTabs);
+  if (activeGemini) {
+    const tabSlot = extractAuthSlotFromUrl(activeGemini.url || "") ?? 0;
+    return {
+      isGeminiPage: true,
+      isGoogleLoginPage: false,
+      tabId: activeGemini.id,
+      authSlot: tabSlot,
+      slotLabel: formatSlotLabel(tabSlot),
+      slotMismatch: tabSlot !== configuredAuthSlot,
+    };
+  }
+
+  const loginTabs = await chrome.tabs.query({ url: "https://accounts.google.com/*" }).catch(() => []);
+  const activeLogin = pickActive(loginTabs);
+  if (activeLogin) {
+    return {
+      isGeminiPage: false,
+      isGoogleLoginPage: true,
+      tabId: activeLogin.id,
+      authSlot: null,
+      slotLabel: null,
+      slotMismatch: false,
+    };
+  }
+  return empty;
+}
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === RECONNECT_ALARM) {
     void connectBridge();
     void Promise.resolve(recycleIdleManagedTab()).catch(() => {});
+    void maybeKeepaliveActiveSlotToken().catch(() => {});
   }
 });
 
-chrome.tabs.onUpdated.addListener((tabId, change) => {
-  if (change.status === "loading" || change.discarded) {
+chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
+  if (change?.status === "loading" || change?.discarded) {
     managedScriptsByTabId.delete(tabId);
     if (managedScripts?.tabId === tabId) managedScripts = null;
+    return;
+  }
+  if (
+    change?.status === "complete" &&
+    tab?.url &&
+    isGeminiOrigin(tab.url) &&
+    !activeAuthRefreshTabIds.has(tabId) &&
+    socketAuthenticated
+  ) {
+    const slot = extractAuthSlotFromUrl(tab.url);
+    if (slot === null) return;
+    const key = String(slot);
+    const now = Date.now();
+    const lastCap = lastPassiveCaptureBySlot.get(key) || 0;
+    if (now - lastCap < PASSIVE_TAB_CAPTURE_MIN_MS) return;
+    const cached = appTokenCache.get(key);
+    const meta = getSlotAuthMetaSync(slot);
+    const needsCapture =
+      !cached?.xsrf ||
+      now - cached.at >= APP_TOKEN_TTL_MS ||
+      meta.status === "needs_login" ||
+      meta.status === "needs_human_verification" ||
+      meta.status === "expired" ||
+      meta.status === "error";
+    if (!needsCapture) return;
+    lastPassiveCaptureBySlot.set(key, now);
+    updateSlotAuthMeta(slot, { cooldownUntil: 0 });
+    const prevUsage = usageCache.get(key);
+    if (prevUsage?.failed) usageCache.delete(key);
+    void directFetchAppBootstrapTokens(slot, { timeoutMs: 10_000, source: "auto_tab_capture" }).catch(() => {});
   }
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  activeAuthRefreshTabIds.delete(tabId);
   managedScriptsByTabId.delete(tabId);
   if (tabId === activeManagedTabId) {
     void withTabLifecycle(async () => {
@@ -4913,6 +6150,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message?.type === "popup_get_state") {
       const settings = await getSettings();
       const tab = await withTabLifecycle(findExistingManagedTab);
+      const configuredSlot = await resolveEffectiveAuthSlot({});
+      const [tokenStatus, activeTabContext] = await Promise.all([
+        buildPublicTokenStatus(configuredSlot),
+        detectActiveTabContext(configuredSlot),
+      ]);
       sendResponse({
         connected: socketAuthenticated,
         status: lastStatusSummary,
@@ -4923,8 +6165,63 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           hasToken: settings.token.length > 0,
           tokenPreview: settings.token ? `${settings.token.slice(0, 6)}...` : "",
           authUser: settings.authUser,
+          accountTier: settings.accountTier,
         },
         managedTab: tab ? { id: tab.id, url: tab.url || "", title: tab.title || "" } : null,
+        tokenStatus,
+        activeTabContext,
+      });
+      return;
+    }
+
+    if (message?.type === "popup_refresh_token") {
+      const t0 = Date.now();
+      let pairingReloaded = false;
+      const settings = await getSettings();
+      if (
+        !socketAuthenticated &&
+        (!settings.token || /4001|4003|auth|token/i.test(String(lastConnectionError || "")))
+      ) {
+        const cfgRes = await reloadBundledLocalConfigIfChanged().catch(() => ({ updated: false }));
+        if (cfgRes?.updated) {
+          pairingReloaded = true;
+          reconnectAttempt = 0;
+          closeSocket();
+          await connectBridge();
+        }
+      }
+      if (message.switchAuthUser !== undefined) {
+        const nextSlot = String(message.switchAuthUser ?? "").trim();
+        if (nextSlot && !/^\d+$/.test(nextSlot)) {
+          sendResponse({ ok: false, error: "Invalid Account Slot (expected a non-negative integer like 0 or 1)." });
+          return;
+        }
+        const persistedSlot = nextSlot === "0" ? "" : nextSlot;
+        await chrome.storage.local.set({ authUser: persistedSlot });
+        sessionAuthUser = persistedSlot || undefined;
+      }
+      const authSlot = await resolveEffectiveAuthSlot({
+        ...(message.authUser !== undefined ? { authUser: message.authUser } : {}),
+      });
+      const rec = await recoverSessionTokens(authSlot, {
+        mode: "manual",
+        reason: message.reloadPreferredTab ? "popup_reload_sync" : "popup_manual_refresh",
+        preferredTabId: Number.isInteger(message.preferredTabId) ? message.preferredTabId : null,
+        reloadPreferredTab: Boolean(message.reloadPreferredTab),
+        allowTabRefresh: true,
+        verifyUsage: message.verifyUsage !== false,
+        throwOnFailure: false,
+      });
+      sendResponse({
+        ok: Boolean(rec.ok),
+        source: rec.source || null,
+        authSlot,
+        slotLabel: formatSlotLabel(authSlot),
+        pairingReloaded,
+        elapsedMs: Date.now() - t0,
+        ...(rec.error ? { error: rec.error } : {}),
+        tokenStatus: rec.tokenStatus,
+        ...(rec.usage ? { usage: rec.usage } : {}),
       });
       return;
     }
@@ -4934,6 +6231,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         enabled: Boolean(message.enabled),
         port: Number.parseInt(String(message.port), 10) || DEFAULT_SETTINGS.port,
         authUser: typeof message.authUser === "string" ? message.authUser.trim() : "",
+        ...(typeof message.accountTier === "string"
+          ? { accountTier: normalizeAccountTier(message.accountTier) }
+          : {}),
       };
       if (typeof message.token === "string" && message.token.trim().length > 0) {
         const rawInput = message.token.trim();
@@ -4949,6 +6249,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             }
             if (typeof parsed.authUser === "string") {
               next.authUser = parsed.authUser.trim();
+            }
+            if (typeof parsed.accountTier === "string") {
+              next.accountTier = normalizeAccountTier(parsed.accountTier);
             }
           } catch {
             next.token = rawInput;
@@ -4985,6 +6288,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             ? parsed.port
             : DEFAULT_SETTINGS.port,
         authUser: typeof parsed.authUser === "string" ? parsed.authUser.trim() : "",
+        ...(typeof parsed.accountTier === "string"
+          ? { accountTier: normalizeAccountTier(parsed.accountTier) }
+          : {}),
       };
       await chrome.storage.local.set(next);
       reconnectAttempt = 0;
@@ -5008,7 +6314,15 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     }
 
     if (message?.type === "popup_jump_tab") {
-      const tab = await ensureManagedTab({ navigateIfNeeded: true, bringToFront: true });
+      const authUser =
+        typeof message.authUser === "string" && /^\d+$/.test(message.authUser.trim())
+          ? message.authUser.trim()
+          : undefined;
+      const tab = await ensureManagedTab({
+        navigateIfNeeded: true,
+        bringToFront: true,
+        ...(authUser !== undefined ? { authUser } : {}),
+      });
       sendResponse({ ok: true, tabId: tab.id });
       return;
     }

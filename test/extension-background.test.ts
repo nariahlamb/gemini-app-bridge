@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, stat, utimes } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
@@ -467,7 +467,7 @@ it("executes direct StreamGenerate fast_generate without opening tabs, parses mo
       runtime: { onInstalled: noListener, onStartup: noListener, onMessage: noListener },
       alarms: { create() {}, onAlarm: noListener },
       storage: {
-        local: { get: async () => ({ token: "placeholder".repeat(4), enabled: false }), set: async () => {} },
+        local: { get: async () => ({ token: "placeholder".repeat(4), enabled: false, accountTier: "ultra" }), set: async () => {} },
         session: { get: async () => ({}), set: async () => {} },
       },
       tabs: { onRemoved: noListener, onUpdated: noListener, create: tabsCreate },
@@ -1588,21 +1588,21 @@ it("defaults omitted model to Carbon with high thinking (never Hydrogen), mounts
 
   vm.runInContext(source, context);
 
-  // 1. Omitted model defaults to Carbon (mode 8, high thinking think=2, never Hydrogen) & mounts notebookIds in inner[0][3] field 12
+  // 1. Omitted model defaults to Neon (mode 3, high thinking think=2) & mounts notebookIds in inner[0][3] field 12
   const genRes = (await vm.runInContext(
     `handleRpcMethod("fast_generate", { prompt: "Review architecture", notebookIds: ["nb_arch_1"], temporary: true });`,
     context,
   )) as { text: string; reportedModel: string };
   expect(tabsCreate).not.toHaveBeenCalled();
   expect(genRes.text).toBe("Grounded on notebook");
-  expect(streamPayloads[0][79]).toBe(8); // Carbon mode=8 (never Hydrogen/FlashLite)
+  expect(streamPayloads[0][79]).toBe(3); // Neon mode=3 (Pro default)
   expect(streamPayloads[0][80]).toBe(2); // High thinking by default
   expect(streamPayloads[0][96]).toBe(1);
-  // Explicit -medium and -low overrides still work; Auto also routes to Carbon high
+  // Explicit -medium and -low overrides still work; Auto routes to Neon high; Ultra accountTier enables Carbon
   const cfgAuto = vm.runInContext(`resolveFastModelConfig("Auto")`, context) as { mode: number; think: number };
-  const cfgMed = vm.runInContext(`resolveFastModelConfig("Carbon-medium")`, context) as { mode: number; think: number };
+  const cfgMed = vm.runInContext(`resolveFastModelConfig("Carbon-medium", { accountTier: "ultra" })`, context) as { mode: number; think: number };
   const cfgLow = vm.runInContext(`resolveFastModelConfig("Neon-low")`, context) as { mode: number; think: number };
-  expect(cfgAuto).toMatchObject({ mode: 8, think: 2 });
+  expect(cfgAuto).toMatchObject({ mode: 3, think: 2 });
   expect(cfgMed).toMatchObject({ mode: 8, think: 4 });
   expect(cfgLow).toMatchObject({ mode: 3, think: 1 });
   const fileSlot = (streamPayloads[0][0] as unknown[])[3] as unknown[][];
@@ -1880,7 +1880,7 @@ it("v2.10: parses real nQd oneof task statuses/timestamps, defaults weekly daysO
       runtime: { onInstalled: noListener, onStartup: noListener, onMessage: noListener },
       alarms: { create() {}, onAlarm: noListener },
       storage: {
-        local: { get: async () => ({ token: "placeholder".repeat(4), enabled: false }), set: async () => {} },
+        local: { get: async () => ({ token: "placeholder".repeat(4), enabled: false, accountTier: "ultra" }), set: async () => {} },
         session: { get: async () => ({}), set: async () => {} },
       },
       tabs: { onRemoved: noListener, onUpdated: noListener, create: vi.fn() },
@@ -1906,7 +1906,7 @@ it("v2.10: parses real nQd oneof task statuses/timestamps, defaults weekly daysO
   expect(listed.tasks[0].nextRunAt).toBeTruthy();
   expect(listed.tasks[1]).toMatchObject({ id: "task_live_paused", status: "paused" });
 
-  // 2) Create binds model alias 'Carbon' -> hex modelId, auto-fills daysOfWeek for weekly unit, and auto-confirms via ttdQDb
+  // 2) Create binds model alias 'Carbon' -> hex modelId (when accountTier='ultra'), auto-fills daysOfWeek for weekly unit, and auto-confirms via ttdQDb
   const created = (await vm.runInContext(
     `handleRpcMethod("fast_manage_task", { action: "create", prompt: "Check releases", title: "Weekly Releases", hour: 8, minute: 15, unit: "week", repeatCount: 5, model: "Carbon", timeZone: "UTC" });`,
     context,
@@ -2692,4 +2692,874 @@ it("v2.12: injects sanitized <system_skill> on first turn only and does not re-i
   expect(capturedPrompts[0]).toContain('<system_skill name="agy-code-auditor/system_skill">');
   expect(capturedPrompts[0]).toContain("Return Gate Verdict.\n</system_skill>\n\nAudit this code");
   expect(capturedPrompts[1]).toBe("Follow-up question");
+});
+
+function createTokenTestHarness(
+  source: string,
+  opts: {
+    fetchImpl: (...args: any[]) => Promise<any>;
+    existingTabs?: Array<{ id: number; url: string; active?: boolean; status?: string; windowId?: number }>;
+    onCreateTab?: (createOpts: any, tabsMap: Map<number, any>) => any;
+    onExecuteScript?: (params: any) => Promise<any[]>;
+    onReloadTab?: (tabId: number, tabsMap: Map<number, any>) => Promise<void>;
+    localStorageInit?: Record<string, any>;
+    windows?: Array<{ id: number; focused?: boolean; state?: string }>;
+  },
+) {
+  const noListener = { addListener() {} };
+  const messageListeners: Array<(msg: any, sender: any, sendResponse: (r: any) => void) => void> = [];
+  const localStore: Record<string, any> = {
+    token: "0123456789abcdef".repeat(4),
+    enabled: false,
+    port: 17321,
+    authUser: "",
+    ...(opts.localStorageInit || {}),
+  };
+  const sessionStore: Record<string, any> = {};
+  const tabsMap = new Map<number, any>();
+  let nextTabId = 500;
+  for (const t of opts.existingTabs || []) {
+    tabsMap.set(t.id, { windowId: 1, status: "complete", active: false, ...t });
+  }
+  const badgeTexts: string[] = [];
+  const createMock = vi.fn(async (createOpts: any) => {
+    const id = nextTabId++;
+    const tab = opts.onCreateTab
+      ? opts.onCreateTab(createOpts, tabsMap)
+      : { id, url: createOpts.url, active: Boolean(createOpts.active), status: "loading", windowId: createOpts.windowId ?? 1 };
+    if (!tab.id) tab.id = id;
+    tabsMap.set(tab.id, tab);
+    return { ...tab };
+  });
+  const removeMock = vi.fn(async (id: number) => {
+    tabsMap.delete(id);
+  });
+  const reloadMock = vi.fn(async (id: number) => {
+    if (opts.onReloadTab) await opts.onReloadTab(id, tabsMap);
+  });
+  const executeScriptMock = vi.fn(async (params: any) => {
+    if (opts.onExecuteScript) return opts.onExecuteScript(params);
+    return [{ result: { fetched: null, wiz: null, fetchStatus: 401 } }];
+  });
+
+  const context = vm.createContext({
+    URL,
+    URLSearchParams,
+    AbortController,
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    Blob,
+    FormData,
+    atob,
+    btoa,
+    crypto: globalThis.crypto,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    fetch: opts.fetchImpl,
+    chrome: {
+      runtime: {
+        onInstalled: noListener,
+        onStartup: noListener,
+        onMessage: { addListener: (fn: any) => messageListeners.push(fn) },
+        getURL: (p: string) => `chrome-extension://test-id/${p}`,
+      },
+      alarms: { create() {}, onAlarm: noListener },
+      storage: {
+        local: {
+          get: async (keys: string[]) => {
+            const out: Record<string, any> = {};
+            for (const k of keys) if (k in localStore) out[k] = localStore[k];
+            return out;
+          },
+          set: async (patch: Record<string, any>) => Object.assign(localStore, patch),
+        },
+        session: {
+          get: async (keys: string[]) => {
+            const out: Record<string, any> = {};
+            for (const k of keys) if (k in sessionStore) out[k] = sessionStore[k];
+            return out;
+          },
+          set: async (patch: Record<string, any>) => Object.assign(sessionStore, patch),
+          remove: async (keys: string[]) => {
+            for (const k of keys) delete sessionStore[k];
+          },
+        },
+      },
+      windows: {
+        getAll: async () => opts.windows ?? [{ id: 1, focused: true, state: "normal" }],
+      },
+      tabs: {
+        onRemoved: noListener,
+        onUpdated: noListener,
+        create: createMock,
+        remove: removeMock,
+        reload: reloadMock,
+        get: async (id: number) => {
+          const t = tabsMap.get(id);
+          if (!t) throw new Error("No tab");
+          return { ...t };
+        },
+        query: async (q: any) => {
+          const all = Array.from(tabsMap.values());
+          if (!q?.url) return all;
+          const prefix = String(q.url).replace(/\*$/, "");
+          return all.filter((t) => String(t.url || "").startsWith(prefix));
+        },
+      },
+      scripting: { executeScript: executeScriptMock },
+      action: {
+        setBadgeText: async ({ text }: { text: string }) => {
+          badgeTexts.push(text);
+        },
+        setBadgeBackgroundColor: async () => {},
+      },
+    },
+  });
+  vm.runInContext(source, context);
+
+  const sendPopupMessage = (msg: any) =>
+    new Promise<any>((resolve) => {
+      messageListeners[0](msg, {}, resolve);
+    });
+
+  return {
+    context,
+    tabsMap,
+    localStore,
+    sessionStore,
+    badgeTexts,
+    createMock,
+    removeMock,
+    reloadMock,
+    executeScriptMock,
+    sendPopupMessage,
+  };
+}
+
+it("v2.12 token auto-recovery: silent tab PassiveLogin heals expired batchexecute and StreamGenerate with progress stage", async () => {
+  const source = await readFile("extension/background.js", "utf8");
+  let sessionRefreshed = false;
+  let batchAttempts = 0;
+  let streamAttempts = 0;
+  const freshXsrf = "FRESH_XSRF_SECRET_9999999999";
+
+  const makeStreamBody = (answer: string) => {
+    const inner = [null, ["c_rec", "r_rec"], null, null, [["rc_rec", [answer]]]];
+    const frame = JSON.stringify([["wrb.fr", null, JSON.stringify(inner)]]);
+    return `)]}'\n\n${frame.length}\n${frame}\n`;
+  };
+
+  const harness = createTokenTestHarness(source, {
+    fetchImpl: async (url: string) => {
+      if (url === "https://gemini.google.com/app") {
+        if (!sessionRefreshed) {
+          return { ok: false, status: 0, type: "opaqueredirect", text: async () => "" };
+        }
+        return {
+          ok: true,
+          status: 200,
+          type: "basic",
+          text: async () => `"SNlM0e":"${freshXsrf}","cfb2h":"boq_gemini-web-uiserver_20261118.04_p0"`,
+        };
+      }
+      if (url.includes("/_/BardChatUi/data/batchexecute")) {
+        batchAttempts++;
+        if (batchAttempts === 1) {
+          return { ok: false, status: 0, type: "opaqueredirect", text: async () => "" };
+        }
+        const frame = JSON.stringify([["wrb.fr", "CNgdBe", JSON.stringify([[]]), null, null, null, "generic"]]);
+        return { ok: true, status: 200, type: "basic", text: async () => `)]}'\n${frame.length}\n${frame}\n` };
+      }
+      if (url.includes("StreamGenerate")) {
+        streamAttempts++;
+        if (streamAttempts === 1) {
+          sessionRefreshed = false;
+          return {
+            ok: false,
+            status: 401,
+            type: "basic",
+            body: { cancel: async () => {} },
+            text: async () => "Unauthorized",
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          type: "basic",
+          headers: { get: () => "text/plain" },
+          text: async () => makeStreamBody("Recovered answer"),
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+    onCreateTab: (createOpts, tabsMap) => {
+      expect(createOpts.active).toBe(false);
+      const tab = {
+        id: 700 + tabsMap.size,
+        url: "https://accounts.google.com/PassiveLogin?continue=https://gemini.google.com/app",
+        active: false,
+        status: "loading",
+        windowId: 1,
+      };
+      setTimeout(() => {
+        tab.url = "https://gemini.google.com/app";
+        tab.status = "complete";
+        sessionRefreshed = true;
+      }, 60);
+      return tab;
+    },
+  });
+
+  // Seed stale cached token so batchexecute directly hits opaqueredirect
+  vm.runInContext(
+    `appTokenCache.set("0", { at: Date.now(), xsrf: "STALE_XSRF_TOKEN_000000", bl: "boq_gemini-web-uiserver_20261118.04_p0" });`,
+    harness.context,
+  );
+  const gemsRes = await vm.runInContext(`handleRpcMethod("fast_list_gems", {})`, harness.context);
+  expect(gemsRes.gems).toEqual([]);
+  expect(batchAttempts).toBe(2);
+  expect(harness.createMock).toHaveBeenCalledTimes(1);
+  expect(harness.removeMock).toHaveBeenCalledTimes(1);
+
+  // Now expire again during StreamGenerate and capture emitProgress("refreshing_token")
+  const stages: string[] = [];
+  (harness.context as any).__captureProgress = (p: any) => stages.push(p.stage);
+  const genRes = await vm.runInContext(
+    `fastGenerate({ prompt: "hi", model: "Neon", temporary: false }, __captureProgress)`,
+    harness.context,
+  );
+  expect(genRes.text).toBe("Recovered answer");
+  expect(streamAttempts).toBe(2);
+  expect(stages).toContain("refreshing_token");
+  expect(harness.createMock).toHaveBeenCalledTimes(2);
+  expect(harness.removeMock).toHaveBeenCalledTimes(2);
+});
+
+it("v2.12 token recovery: uses existing matching Gemini tab via tab_fetch without creating new tab and rejects cross-slot", async () => {
+  const source = await readFile("extension/background.js", "utf8");
+  const harness = createTokenTestHarness(source, {
+    existingTabs: [
+      { id: 101, url: "https://gemini.google.com/u/1/app", active: true, status: "complete" },
+      { id: 102, url: "https://gemini.google.com/app", active: false, status: "complete" },
+    ],
+    fetchImpl: async (url: string) => {
+      if (url.includes("/app")) {
+        return { ok: false, status: 0, type: "opaqueredirect", text: async () => "" };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+    onExecuteScript: async (params: any) => {
+      expect(params.target.tabId).toBe(102); // Must pick slot 0 tab, never /u/1 tab 101
+      return [
+        {
+          result: {
+            fetched: {
+              xsrf: "TAB_FETCH_XSRF_1234567890",
+              bl: "boq_gemini-web-uiserver_20261118.04_p0",
+              skillsPushId: "feeds/tab-skills",
+              clientPctx: "pctx1",
+            },
+            wiz: null,
+            fetchStatus: 200,
+          },
+        },
+      ];
+    },
+  });
+
+  const rec = await vm.runInContext(
+    `recoverSessionTokens(0, { mode: "auto", reason: "test_tab_fetch", throwOnFailure: false })`,
+    harness.context,
+  );
+  expect(rec.ok).toBe(true);
+  expect(rec.source).toBe("tab_fetch");
+  expect(harness.createMock).not.toHaveBeenCalled();
+
+  // If only /u/1 tab exists, slot 0 must NOT read /u/1 tab
+  harness.tabsMap.delete(102);
+  const matchingForSlot0 = await vm.runInContext(`findMatchingGeminiTabs(0)`, harness.context);
+  expect(matchingForSlot0).toHaveLength(0);
+});
+
+it("v2.12 token auto-recovery: batchexecute code 7 and get_usage opaqueredirect recover and retry", async () => {
+  const source = await readFile("extension/background.js", "utf8");
+  let refreshed = false;
+  let batchCalls = 0;
+  let usageCalls = 0;
+
+  const harness = createTokenTestHarness(source, {
+    fetchImpl: async (url: string) => {
+      if (url === "https://gemini.google.com/app") {
+        if (!refreshed) return { ok: false, status: 0, type: "opaqueredirect", text: async () => "" };
+        return {
+          ok: true,
+          status: 200,
+          type: "basic",
+          text: async () => `"SNlM0e":"CODE7_FRESH_XSRF_999999","cfb2h":"boq_gemini-web-uiserver_20261118.04_p0"`,
+        };
+      }
+      if (url.includes("/_/BardChatUi/data/batchexecute")) {
+        batchCalls++;
+        if (batchCalls === 1) {
+          const errFrame = JSON.stringify([["wrb.fr", "CNgdBe", null, null, null, [7], "generic"]]);
+          return { ok: true, status: 200, type: "basic", text: async () => `)]}'\n${errFrame.length}\n${errFrame}\n` };
+        }
+        const okFrame = JSON.stringify([["wrb.fr", "CNgdBe", JSON.stringify([[]]), null, null, null, "generic"]]);
+        return { ok: true, status: 200, type: "basic", text: async () => `)]}'\n${okFrame.length}\n${okFrame}\n` };
+      }
+      if (url.includes("GEMINI_WEB_GRAPHQL")) {
+        usageCalls++;
+        if (usageCalls === 1) {
+          refreshed = false;
+          return { ok: false, status: 0, type: "opaqueredirect", text: async () => "" };
+        }
+        return {
+          ok: true,
+          status: 200,
+          type: "basic",
+          text: async () =>
+            JSON.stringify([
+              {
+                data: {
+                  viewer: {
+                    rpcs: {
+                      getUsageInfo: {
+                        subscriptionTier: "TIER2",
+                        pools: [{ poolType: "GXU_FIVE_HOURLY", percentageUsed: 0.04 }],
+                      },
+                    },
+                  },
+                },
+              },
+            ]),
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+    onCreateTab: (_opts, tabsMap) => {
+      const tab = { id: 800 + tabsMap.size, url: "https://gemini.google.com/app", active: false, status: "complete", windowId: 1 };
+      refreshed = true;
+      return tab;
+    },
+  });
+
+  vm.runInContext(
+    `appTokenCache.set("0", { at: Date.now(), xsrf: "OLD_XSRF_FOR_CODE7_111111", bl: "boq_gemini-web-uiserver_20261118.04_p0" });`,
+    harness.context,
+  );
+  const res = await vm.runInContext(`batchExecute(0, [{ rpcid: "CNgdBe", payload: "[]" }])`, harness.context);
+  expect(res).toHaveLength(1);
+  expect(batchCalls).toBe(2);
+
+  const usage = await vm.runInContext(`fetchGeminiUsage({ forceRefresh: true })`, harness.context);
+  expect(usage.ok).toBe(true);
+  expect(usageCalls).toBe(2);
+});
+
+it("v2.12 token auto-recovery: uploadFastAttachment and uploadSkillZipToScotty recover on 401/403", async () => {
+  const source = await readFile("extension/background.js", "utf8");
+  let attCalls = 0;
+  let skillStartCalls = 0;
+  let refreshed = false;
+
+  const harness = createTokenTestHarness(source, {
+    fetchImpl: async (url: string, init: any) => {
+      if (url === "https://gemini.google.com/app") {
+        if (!refreshed) return { ok: false, status: 401, type: "basic", text: async () => "" };
+        return {
+          ok: true,
+          status: 200,
+          type: "basic",
+          text: async () => `"SNlM0e":"UPLOAD_FRESH_XSRF_777777","cfb2h":"boq_gemini-web-uiserver_20261118.04_p0","KnDnFf":"feeds/skills"`,
+        };
+      }
+      if (url === "https://content-push.googleapis.com/upload/") {
+        const isSkill = init?.headers?.["X-Tenant-Id"] === "agent_skills";
+        if (!isSkill) {
+          attCalls++;
+          if (attCalls === 1) return { ok: false, status: 401, type: "basic", text: async () => "" };
+          return { ok: true, status: 200, type: "basic", text: async () => "/contrib_service/att_123" };
+        }
+        skillStartCalls++;
+        if (skillStartCalls === 1) return { ok: false, status: 403, type: "basic", text: async () => "" };
+        return {
+          ok: true,
+          status: 200,
+          type: "basic",
+          headers: { get: (k: string) => (k.toLowerCase() === "x-goog-upload-url" ? "https://content-push.googleapis.com/fin" : null) },
+          text: async () => "",
+        };
+      }
+      if (url === "https://content-push.googleapis.com/fin") {
+        return { ok: true, status: 200, type: "basic", text: async () => "blob_skill_ok" };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+    onCreateTab: (_opts, tabsMap) => {
+      refreshed = true;
+      return { id: 850 + tabsMap.size, url: "https://gemini.google.com/app", active: false, status: "complete", windowId: 1 };
+    },
+  });
+
+  const att = await vm.runInContext(
+    `uploadFastAttachment(0, { name: "a.txt", mimeType: "text/plain", base64: btoa("hello") }, 10000)`,
+    harness.context,
+  );
+  expect(att.uploadPath).toBe("/contrib_service/att_123");
+  expect(attCalls).toBe(2);
+
+  refreshed = false;
+  const blobId = await vm.runInContext(
+    `uploadSkillZipToScotty(0, "test-skill", new Uint8Array([80, 75, 3, 4]))`,
+    harness.context,
+  );
+  expect(blobId).toBe("blob_skill_ok");
+  expect(skillStartCalls).toBe(2);
+});
+
+it("v2.12 token recovery: coalesces concurrent recoveries, cools down after ServiceLogin, and manual refresh bypasses cooldown", async () => {
+  const source = await readFile("extension/background.js", "utf8");
+  let allowSuccess = false;
+  const harness = createTokenTestHarness(source, {
+    fetchImpl: async (url: string) => {
+      if (url === "https://gemini.google.com/app") {
+        if (!allowSuccess) return { ok: false, status: 0, type: "opaqueredirect", text: async () => "" };
+        return {
+          ok: true,
+          status: 200,
+          type: "basic",
+          text: async () => `"SNlM0e":"MANUAL_BYPASS_XSRF_888888","cfb2h":"boq_gemini-web-uiserver_20261118.04_p0"`,
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+    onCreateTab: (_opts, tabsMap) => ({
+      id: 900 + tabsMap.size,
+      url: "https://accounts.google.com/v3/signin/identifier",
+      active: false,
+      status: "complete",
+      windowId: 1,
+    }),
+  });
+
+  // Concurrent auto recoveries must coalesce to a single tabs.create
+  const [r1, r2] = await Promise.all([
+    vm.runInContext(`recoverSessionTokens(0, { mode: "auto", reason: "c1", throwOnFailure: false })`, harness.context),
+    vm.runInContext(`recoverSessionTokens(0, { mode: "auto", reason: "c2", throwOnFailure: false })`, harness.context),
+  ]);
+  expect(r1.ok).toBe(false);
+  expect(r2.ok).toBe(false);
+  expect(r1.status).toBe("needs_login");
+  expect(harness.createMock).toHaveBeenCalledTimes(1);
+  expect(harness.badgeTexts).toContain("!");
+
+  // Within 60s cooldown, second auto recovery must NOT open another tab
+  const r3 = await vm.runInContext(
+    `recoverSessionTokens(0, { mode: "auto", reason: "c3", throwOnFailure: false })`,
+    harness.context,
+  );
+  expect(r3.ok).toBe(false);
+  expect(harness.createMock).toHaveBeenCalledTimes(1);
+
+  // Manual popup refresh bypasses cooldown and succeeds once signed in
+  allowSuccess = true;
+  const manualRes = await harness.sendPopupMessage({ type: "popup_refresh_token", verifyUsage: false });
+  expect(manualRes.ok).toBe(true);
+  expect(manualRes.tokenStatus.status).toBe("valid");
+});
+
+it("v2.12 popup messages: masks XSRF, supports switchAuthUser and reloadPreferredTab without closing user tab", async () => {
+  const source = await readFile("extension/background.js", "utf8");
+  const fullXsrf0 = "SUPER_SECRET_XSRF_SLOT0_XYZ";
+  const fullXsrf1 = "SUPER_SECRET_XSRF_SLOT1_ABC";
+
+  const harness = createTokenTestHarness(source, {
+    existingTabs: [
+      { id: 301, url: "https://gemini.google.com/u/1/app", active: true, status: "complete" },
+    ],
+    fetchImpl: async (url: string) => {
+      if (url === "https://gemini.google.com/u/1/app") {
+        return {
+          ok: true,
+          status: 200,
+          type: "basic",
+          text: async () => `"SNlM0e":"${fullXsrf1}","cfb2h":"boq_gemini-web-uiserver_20261118.04_p0"`,
+        };
+      }
+      if (url === "https://gemini.google.com/app") {
+        return {
+          ok: true,
+          status: 200,
+          type: "basic",
+          text: async () => `"SNlM0e":"${fullXsrf0}","cfb2h":"boq_gemini-web-uiserver_20261118.04_p0"`,
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+
+  // Initial popup_get_state detects active /u/1 tab mismatch with default slot 0
+  const state1 = await harness.sendPopupMessage({ type: "popup_get_state" });
+  expect(state1.activeTabContext.isGeminiPage).toBe(true);
+  expect(state1.activeTabContext.authSlot).toBe(1);
+  expect(state1.activeTabContext.slotMismatch).toBe(true);
+
+  // Switch slot to 1 and refresh; verify response masks full XSRF
+  const switchRes = await harness.sendPopupMessage({
+    type: "popup_refresh_token",
+    switchAuthUser: "1",
+    authUser: "1",
+    preferredTabId: 301,
+    verifyUsage: false,
+  });
+  expect(switchRes.ok).toBe(true);
+  expect(switchRes.authSlot).toBe(1);
+  expect(harness.localStore.authUser).toBe("1");
+  expect(switchRes.tokenStatus.tokenPreview).toBe("SUPER_...");
+  expect(JSON.stringify(switchRes)).not.toContain(fullXsrf1);
+
+  // RPC refresh_tokens also masks full XSRF
+  const rpcRes = await vm.runInContext(
+    `handleRpcMethod("refresh_tokens", { authUser: "1", verifyUsage: false })`,
+    harness.context,
+  );
+  expect(rpcRes.ok).toBe(true);
+  expect(JSON.stringify(rpcRes)).not.toContain(fullXsrf1);
+
+  // reloadPreferredTab reloads user tab 301 and NEVER closes it
+  const reloadRes = await harness.sendPopupMessage({
+    type: "popup_refresh_token",
+    authUser: "1",
+    preferredTabId: 301,
+    reloadPreferredTab: true,
+    verifyUsage: false,
+  });
+  expect(reloadRes.ok).toBe(true);
+  expect(reloadRes.source).toBe("page_reload");
+  expect(harness.reloadMock).toHaveBeenCalledWith(301);
+  expect(harness.removeMock).not.toHaveBeenCalledWith(301);
+});
+
+it("v2.12 WS 4003 & orphan sweep: reloads changed local-config.json and protects activeAuthRefreshTabIds", async () => {
+  const source = await readFile("extension/background.js", "utf8");
+  const rotatedToken = "fedcba9876543210".repeat(4);
+  const harness = createTokenTestHarness(source, {
+    localStorageInit: {
+      token: "0123456789abcdef".repeat(4),
+      managedTabIds: [601, 602],
+    },
+    existingTabs: [
+      { id: 601, url: "https://gemini.google.com/app", active: false, status: "complete" },
+      { id: 602, url: "https://gemini.google.com/app", active: false, status: "complete" },
+    ],
+    fetchImpl: async (url: string) => {
+      if (url.endsWith("local-config.json")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ enabled: true, port: 17321, token: rotatedToken, authUser: "" }),
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+
+  // reloadBundledLocalConfigIfChanged updates storage when token rotates
+  const r1 = await vm.runInContext(`reloadBundledLocalConfigIfChanged()`, harness.context);
+  expect(r1.updated).toBe(true);
+  expect(harness.localStore.token).toBe(rotatedToken);
+  const r2 = await vm.runInContext(`reloadBundledLocalConfigIfChanged()`, harness.context);
+  expect(r2.updated).toBe(false);
+
+  // Protect tab 601 in activeAuthRefreshTabIds; sweepOrphanManagedTabs must only remove 602
+  vm.runInContext(`activeAuthRefreshTabIds.add(601);`, harness.context);
+  await vm.runInContext(`sweepOrphanManagedTabs()`, harness.context);
+  expect(harness.removeMock).not.toHaveBeenCalledWith(601);
+  expect(harness.removeMock).toHaveBeenCalledWith(602);
+});
+
+it("v2.12 popup UI smoke: required token controls exist in popup.html and popup.js parses cleanly with EN/ZH i18n keys", async () => {
+  const html = await readFile("extension/popup.html", "utf8");
+  const js = await readFile("extension/popup.js", "utf8");
+
+  for (const id of [
+    "refresh-token-btn",
+    "reload-sync-btn",
+    "switch-slot-refresh-btn",
+    "token-pill",
+    "token-meta",
+    "page-context",
+    "token-slot-badge",
+    "token-feedback",
+  ]) {
+    expect(html).toContain(`id="${id}"`);
+  }
+
+  // Verify popup.js syntax compiles cleanly
+  expect(() => new vm.Script(js, { filename: "extension/popup.js" })).not.toThrow();
+
+  // Verify EN and ZH dictionaries have matching top-level keys
+  const probeCtx = vm.createContext({
+    navigator: { language: "en" },
+    document: {
+      documentElement: { lang: "en" },
+      getElementById: () => ({
+        addEventListener() {},
+        classList: { add() {} },
+        style: {},
+      }),
+      querySelectorAll: () => [],
+    },
+    chrome: {
+      storage: { local: { get: async () => ({}), set: async () => {} } },
+      runtime: { sendMessage: async () => null, getURL: (p: string) => p },
+    },
+  });
+  vm.runInContext(js, probeCtx);
+  const keyDiff = vm.runInContext(
+    `(() => {
+      const en = Object.keys(I18N.en).sort();
+      const zh = Object.keys(I18N.zh).sort();
+      return {
+        missingInZh: en.filter((k) => !zh.includes(k)),
+        missingInEn: zh.filter((k) => !en.includes(k)),
+      };
+    })()`,
+    probeCtx,
+  );
+  expect(keyDiff.missingInZh).toEqual([]);
+  expect(keyDiff.missingInEn).toEqual([]);
+});
+
+it("v2.13 Pro tier: maps Carbon/omitted to Neon, handles ViewerRpcs.getUserStatus gracefully, and syncs authUser + accountTier on local-config reload", async () => {
+  const source = await readFile("extension/background.js", "utf8");
+  const seenHeaders: string[] = [];
+  const harness = createTokenTestHarness(source, {
+    localStorageInit: {
+      token: "0123456789abcdef".repeat(4),
+      enabled: false,
+      port: 17321,
+      authUser: "0",
+      accountTier: "ultra",
+    },
+    fetchImpl: async (url: string, init?: { headers?: Record<string, string> }) => {
+      if (url.endsWith("local-config.json")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            enabled: true,
+            port: 17321,
+            token: "0123456789abcdef".repeat(4),
+            authUser: "3",
+            accountTier: "pro",
+          }),
+        };
+      }
+      if (url.endsWith("/u/3/app")) {
+        return {
+          ok: true,
+          status: 200,
+          type: "basic",
+          text: async () => `{"SNlM0e":"xsrf_pro_u3_123456","cfb2h":"boq_gemini-web-uiserver_20261208.07_p0"}`,
+        };
+      }
+      if (url.includes("GEMINI_WEB_GRAPHQL")) {
+        return {
+          ok: true,
+          status: 200,
+          type: "basic",
+          text: async () => `)]}'\n${JSON.stringify([{ errors: [{ message: "field does not exist: ViewerRpcs.getUserStatus" }] }])}`,
+        };
+      }
+      if (url.includes("StreamGenerate")) {
+        seenHeaders.push(String(init?.headers?.["x-goog-ext-525001261-jspb"] || ""));
+        const inner = [null, ["c_pro_1", "r_pro_1"], null, null, [["rc_pro_1", ["PRO_NEON_OK"]]], "e6fa609c3fa255c0", null, null, "4 Neon"];
+        return {
+          ok: true,
+          status: 200,
+          type: "basic",
+          text: async () => `)]}'\n100\n${JSON.stringify([["wrb.fr", null, JSON.stringify(inner)]])}\n`,
+        };
+      }
+      if (url.includes("rpcids=GzXR5e")) {
+        return { ok: true, status: 200, type: "basic", text: async () => `)]}'\n100\n${JSON.stringify([["wrb.fr", "GzXR5e", null, null, null, [], "generic"]])}\n` };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+
+  // 1) reloadBundledLocalConfigIfChanged syncs authUser ("0" -> "3") and accountTier ("ultra" -> "pro")
+  const reloadRes = await vm.runInContext(`reloadBundledLocalConfigIfChanged()`, harness.context);
+  expect(reloadRes).toMatchObject({ updated: true, authUser: "3", accountTier: "pro" });
+  expect(harness.localStore.authUser).toBe("3");
+  expect(harness.localStore.accountTier).toBe("pro");
+
+  // 2) get_usage gracefully handles ViewerRpcs.getUserStatus schema mismatch with fallback subscriptionTier="PRO"
+  const usageRes = await vm.runInContext(`handleRpcMethod("get_usage", { forceRefresh: true })`, harness.context);
+  expect(usageRes).toMatchObject({
+    ok: true,
+    usageUnsupported: true,
+    subscriptionTier: "PRO",
+    windows: [],
+  });
+
+  // 3) In Pro tier, both omitted model and explicit model="Carbon" route to Neon (e6fa609c3fa255c0, mode 3)
+  await vm.runInContext(`handleRpcMethod("fast_generate", { prompt: "Test default", temporary: true })`, harness.context);
+  await vm.runInContext(`handleRpcMethod("fast_generate", { prompt: "Test carbon fallback", model: "Carbon", temporary: true })`, harness.context);
+  expect(seenHeaders).toHaveLength(2);
+  for (const h of seenHeaders) {
+    expect(h).toContain("e6fa609c3fa255c0");
+    expect(h).toContain(",3,2,");
+  }
+});
+
+it("v2.13 local skill catalog fallback: resolves agy-* skill when cloud listGems returns empty", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "gemini-local-skill-"));
+  const catalogPath = path.join(dir, "agy-gems.json");
+  const prevCatalogEnv = process.env.GEMINI_MCP_SKILLS_CATALOG;
+  await writeFile(
+    catalogPath,
+    JSON.stringify({
+      schemaVersion: "1.0",
+      gems: [
+        {
+          slug: "agy-local-architect",
+          name: "AGY Local Architect & Patch Drafter",
+          enabled: false,
+          recommendedModel: "Neon",
+          description: "Local architect skill.",
+          prompt: "Draft surgical patches.",
+        },
+      ],
+    }),
+    "utf8",
+  );
+  process.env.GEMINI_MCP_SKILLS_CATALOG = catalogPath;
+
+  const store = new SessionStore(path.join(dir, "sessions.json"));
+  await store.load();
+  const receivedCalls: Array<{
+    gemId?: string;
+    skillSpec?: { id: string; name: string; prompt: string; enabled?: boolean };
+  }> = [];
+  const listGems = vi.fn(async () => ({ gems: [] }));
+  const fastGenerate = vi.fn(
+    async (params: {
+      gemId?: string;
+      skillSpec?: { id: string; name: string; prompt: string; enabled?: boolean };
+    }) => {
+      receivedCalls.push({ gemId: params.gemId, skillSpec: params.skillSpec });
+      return {
+        text: "LOCAL_SKILL_OK",
+        sources: [],
+        requestedModel: "Neon",
+        reportedModel: "4 Neon",
+        conversationId: null,
+        remoteConversationId: "cid_local_1",
+        temporaryActive: true,
+        url: "https://gemini.google.com/u/3/app",
+      };
+    },
+  );
+  const manager = new JobManager(
+    {
+      connectionMode: "extension",
+      config: { appUrl: "https://gemini.google.com/u/3/app", quiescenceMs: 100 },
+      listGems,
+      fastGenerate,
+      deleteConversations: vi.fn(async (ids: string[]) => ({ deleted: ids, failed: [] })),
+    } as unknown as GeminiDriver,
+    store,
+  );
+
+  try {
+    const res = await manager.submitAsk({
+      prompt: "Plan refactor",
+      gemId: "agy-local-architect",
+      wait: true,
+    });
+    expect(res.ok).toBe(true);
+    expect(receivedCalls[0]?.gemId).toBeUndefined();
+    expect(receivedCalls[0]?.skillSpec).toEqual({
+      id: "local:agy-local-architect",
+      name: "agy-local-architect",
+      description: "Local architect skill.",
+      prompt: "Draft surgical patches.",
+      enabled: false,
+    });
+  } finally {
+    if (prevCatalogEnv === undefined) {
+      delete process.env.GEMINI_MCP_SKILLS_CATALOG;
+    } else {
+      process.env.GEMINI_MCP_SKILLS_CATALOG = prevCatalogEnv;
+    }
+    manager.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("v2.13 auth recovery resilience: Tier1 timeout cascades to Tier2/3, loading gemini_ready tab probes early, and popup_save_settings preserves accountTier", async () => {
+  const source = await readFile("extension/background.js", "utf8");
+  let silentTabOpened = false;
+  const harness = createTokenTestHarness(source, {
+    localStorageInit: {
+      token: "0123456789abcdef".repeat(4),
+      enabled: true,
+      port: 17321,
+      authUser: "3",
+      accountTier: "ultra",
+    },
+    fetchImpl: async (url: string) => {
+      if (url.endsWith("/u/3/app")) {
+        if (!silentTabOpened) {
+          const timeoutErr = new Error("FAST_TIMEOUT: Gemini /app bootstrap timed out.");
+          (timeoutErr as Error & { authCode?: string }).authCode = "TIMEOUT";
+          throw timeoutErr;
+        }
+        return {
+          ok: true,
+          status: 200,
+          type: "basic",
+          text: async () => `"SNlM0e":"ULTRA_RECOVERED_XSRF_123456","cfb2h":"boq_gemini-web-uiserver_20261211.03_p0"`,
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+    onCreateTab: (_opts, tabsMap) => {
+      // Simulate Vivaldi keeping tab.status="loading" after URL settles on /u/3/app
+      const tab = { id: 950 + tabsMap.size, url: "https://gemini.google.com/u/3/app", active: false, status: "loading", windowId: 1 };
+      setTimeout(() => {
+        silentTabOpened = true;
+      }, 300);
+      return tab;
+    },
+  });
+
+  // 1) popup_save_settings updates/preserves accountTier instead of silently dropping it
+  const saveRes = await harness.sendPopupMessage({
+    type: "popup_save_settings",
+    enabled: true,
+    port: 17321,
+    authUser: "3",
+    accountTier: "ultra",
+    token: "",
+  });
+  expect(saveRes.ok).toBe(true);
+  expect(harness.localStore.accountTier).toBe("ultra");
+
+  const stateRes = await harness.sendPopupMessage({ type: "popup_get_state" });
+  expect(stateRes.settings.accountTier).toBe("ultra");
+
+  // 2) Tier1 TIMEOUT must cascade to silent tab, and probe even while tab.status remains "loading"
+  const rec = await vm.runInContext(
+    `recoverSessionTokens(3, { mode: "auto", reason: "tier1_timeout_test", throwOnFailure: false })`,
+    harness.context,
+  );
+  expect(rec.ok).toBe(true);
+  expect(rec.source).toBe("silent_tab");
+  expect(harness.createMock).toHaveBeenCalledTimes(1);
 });

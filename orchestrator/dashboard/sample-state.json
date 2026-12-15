@@ -1,0 +1,151 @@
+{
+  "generatedAt": "2026-12-14T10:40:00Z",
+  "profiles": [
+    {
+      "id": "prof-core-a",
+      "name": "Core Worker A",
+      "status": "online",
+      "concurrency": 4,
+      "activeTasks": 2,
+      "weight": 100,
+      "tags": [
+        "gpu",
+        "high-mem"
+      ],
+      "endpoint": "http://127.0.0.1:9101"
+    },
+    {
+      "id": "prof-edge-b",
+      "name": "Edge Worker B",
+      "status": "degraded",
+      "concurrency": 2,
+      "activeTasks": 1,
+      "weight": 60,
+      "tags": [
+        "cpu",
+        "low-latency"
+      ],
+      "endpoint": "http://127.0.0.1:9102"
+    },
+    {
+      "id": "prof-batch-c",
+      "name": "Batch Worker C",
+      "status": "offline",
+      "concurrency": 6,
+      "activeTasks": 0,
+      "weight": 0,
+      "tags": [
+        "batch"
+      ],
+      "endpoint": "http://127.0.0.1:9103"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "task-1041",
+      "name": "index-embeddings-v2",
+      "status": "running",
+      "profileId": "prof-core-a",
+      "stickyKey": "tenant:alpha",
+      "durationMs": 4280,
+      "retries": 0,
+      "updatedAt": "2026-12-14T10:39:54Z",
+      "error": ""
+    },
+    {
+      "id": "task-1042",
+      "name": "compile-prompt-graph",
+      "status": "queued",
+      "profileId": "prof-core-a",
+      "stickyKey": "tenant:beta",
+      "durationMs": 0,
+      "retries": 0,
+      "updatedAt": "2026-12-14T10:39:58Z",
+      "error": ""
+    },
+    {
+      "id": "task-1039",
+      "name": "sync-checkpoint-delta",
+      "status": "failed",
+      "profileId": "prof-edge-b",
+      "stickyKey": "tenant:gamma",
+      "durationMs": 12940,
+      "retries": 2,
+      "updatedAt": "2026-12-14T10:38:10Z",
+      "error": "UPSTREAM_TIMEOUT: heartbeat missed after 12000ms"
+    },
+    {
+      "id": "task-1038",
+      "name": "export-audit-bundle",
+      "status": "succeeded",
+      "profileId": "prof-core-a",
+      "stickyKey": "tenant:alpha",
+      "durationMs": 1840,
+      "retries": 0,
+      "updatedAt": "2026-12-14T10:36:22Z",
+      "error": ""
+    },
+    {
+      "id": "task-1035",
+      "name": "drain-legacy-queue",
+      "status": "cancelled",
+      "profileId": "prof-batch-c",
+      "stickyKey": "tenant:ops",
+      "durationMs": 650,
+      "retries": 1,
+      "updatedAt": "2026-12-14T10:30:05Z",
+      "error": "Cancelled by operator"
+    }
+  ],
+  "metrics": {
+    "requestsPerMin": 142,
+    "successRate": 0.946,
+    "p50LatencyMs": 310,
+    "p95LatencyMs": 1890,
+    "queueDepth": 3,
+    "retryRate": 0.042
+  },
+  "stickiness": [
+    {
+      "key": "tenant:alpha",
+      "profileId": "prof-core-a",
+      "hits": 48,
+      "ttlSec": 540,
+      "state": "bound"
+    },
+    {
+      "key": "tenant:beta",
+      "profileId": "prof-core-a",
+      "hits": 11,
+      "ttlSec": 420,
+      "state": "bound"
+    },
+    {
+      "key": "tenant:gamma",
+      "profileId": "prof-edge-b",
+      "hits": 6,
+      "ttlSec": 45,
+      "state": "degraded"
+    }
+  ],
+  "faults": [
+    {
+      "id": "fault-01",
+      "target": "prof-batch-c",
+      "severity": "critical",
+      "code": "CIRCUIT_OPEN",
+      "message": "连续 5 次健康检查失败，熔断器已开启",
+      "active": true,
+      "since": "2026-12-14T10:29:40Z"
+    },
+    {
+      "id": "fault-02",
+      "target": "prof-edge-b",
+      "severity": "warning",
+      "code": "HIGH_P95_LATENCY",
+      "message": "P95 延迟超过 1500ms 阈值，权重已降级至 60",
+      "active": true,
+      "since": "2026-12-14T10:37:12Z"
+    }
+  ]
+}

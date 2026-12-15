@@ -123,7 +123,7 @@ export function registerNotebookAndTaskTools(
           .string()
           .min(1)
           .optional()
-          .describe("Optional model alias ('Neon', 'Carbon') or hex model ID to bind on action='create'."),
+          .describe("Optional model alias ('Neon', 'Hydrogen') or hex model ID to bind on action='create'."),
         languageCode: z
           .string()
           .min(2)

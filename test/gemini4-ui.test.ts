@@ -135,6 +135,8 @@ async function contentFixture() {
     File: MockFile,
     Event: class { constructor(readonly type: string) {} },
     URL, performance, CustomEvent, KeyboardEvent: class {},
+    PointerEvent: class { constructor(readonly type: string) {} },
+    MouseEvent: class { constructor(readonly type: string) {} },
     MutationObserver: class { observe() {} disconnect() {} },
   });
   vm.runInContext(await readFile("extension/content.js", "utf8"), context);
@@ -379,6 +381,35 @@ async function awakeFixture(hash: string) {
   vm.runInContext(await readFile("extension/page-awake.js", "utf8"), context);
   return { window, history, nativeTimer, tasks, elapse: (ms: number) => { now += ms; } };
 }
+
+it.each(["release", "timeout", "personal", "visible"])("scopes background image rendering to a managed action (%s)", async mode => {
+  const events = new EventTarget();
+  const hidden = mode !== "visible";
+  const document = Object.assign(Object.create({hidden, visibilityState:hidden ? "hidden" : "visible"}), {
+    readyState:"interactive", addEventListener:events.addEventListener.bind(events), dispatchEvent:events.dispatchEvent.bind(events),
+  });
+  let expire: (()=>void) | undefined;
+  const ctx = vm.createContext({document, Event, name:mode === "personal" ? "personal-tab" : "__gemini_mcp_isolated_tab__",
+    requestAnimationFrame:()=>1,cancelAnimationFrame:()=>{},addEventListener:vi.fn(),dispatchEvent:vi.fn(),
+    setTimeout:(cb:()=>void,ms:number)=>{if(ms === 60000) expire=cb;return 1;},clearTimeout:vi.fn(),performance:{now:()=>100},
+  });
+  ctx.window=ctx;
+  const script = await readFile("extension/page-awake.js", "utf8");
+  vm.runInContext(script,ctx);
+  vm.runInContext(script,ctx);
+  events.dispatchEvent(new Event("__gemini_mcp_image_begin"));
+  if (mode === "personal" || mode === "visible") {
+    expect(Object.hasOwn(document,"hidden")).toBe(false);
+    expect(expire).toBeUndefined();
+    return;
+  }
+  expect(document.hidden).toBe(false);
+  expect(document.visibilityState).toBe("visible");
+  if (mode === "timeout") expire!();
+  else events.dispatchEvent(new Event("__gemini_mcp_image_end"));
+  expect(Object.hasOwn(document,"hidden")).toBe(false);
+  expect(document.visibilityState).toBe("hidden");
+});
 
 it("leaves personal document-start timers untouched", async () => {
   const { window, history, nativeTimer } = await awakeFixture("");
@@ -756,6 +787,122 @@ it("extracts Gemini 4 lr26 immersive-panel inside side-navigation-v2 and waits f
     }),
   ).resolves.toEqual({ uploaded: 1 });
   expect(spinnerRemoved).toBe(true);
+});
+
+it.each([
+  [1, ["编辑图片 移除附件"], true],
+  [2, ["编辑图片 移除附件", "Edit image Remove attachment"], true],
+  [2, ["编辑图片 移除附件"], false],
+  [2, ["", ""], false],
+  [1, ["编辑图片 移除附件", "编辑图片 移除附件"], false],
+  [2, ["first.jpg", "other.jpg"], false],
+  [2, ["first.jpg", "second.jpg"], true],
+] as const)("image previews: %i requested, %j, accepted=%s", async (count, labels, accepted) => {
+  const { body, dispatch } = await contentFixture();
+  const input = new FixtureElement(['uploader > input[type="file"]'], "", { accept: "image/*" }, body);
+  let sends = 0;
+  input.dispatchEvent.mockImplementation((e: { type?: string }) => {
+    if (e.type === "change") {
+      sends++;
+      const wrapper = new FixtureElement([".attachment-preview-wrapper > *"], "", {}, body);
+      for (const label of labels) new FixtureElement(["uploader-file-preview"], label, {}, wrapper);
+    }
+    return true;
+  });
+  const files = ["first.jpg", "second.jpg"].slice(0, count).map(name => ({name, mimeType: "image/jpeg", base64: "YQ=="}));
+  const result = dispatch({action: "upload_files", files});
+  if (accepted) await expect(result).resolves.toEqual({uploaded: count});
+  else await expect(result).rejects.toThrow(/preview/i);
+  expect(sends).toBe(1);
+});
+
+it.each([false, true])("handles image-only thumbnails and rechecks removal before submit (removed=%s)", async removed => {
+  const {body, dispatch} = await contentFixture();
+  const input = new FixtureElement(['uploader > input[type="file"]'], "", { accept: "image/*" }, body);
+  let changes = 0;
+  input.dispatchEvent.mockImplementation((e: {type?: string}) => {
+    if (e.type === "change") {
+      changes++;
+      const card = new FixtureElement([".file-preview-container"], "", {}, body);
+      new FixtureElement(['img[src^="blob:"]'], "", {}, card);
+      const query = body.querySelector.bind(body);
+      body.querySelector = (sel: string) => {
+        if (removed && sel.includes("loading-spinner")) card.remove();
+        return query(sel);
+      };
+      if (removed) queueMicrotask(() => card.remove());
+    }
+    return true;
+  });
+  const promise = dispatch({action:"upload_files", files:[{name:"one.jpg",mimeType:"image/jpeg",base64:"YQ=="}]});
+  if (removed) await expect(promise).rejects.toThrow(/preview/i);
+  else await expect(promise).resolves.toEqual({uploaded:1});
+  expect(changes).toBe(1);
+});
+
+it("consumes an upload once across document capture and window bubble", async () => {
+  const listeners: Array<() => void> = [];
+  const on = (name:string, fn:()=>void) => { if(name === "__gemini_mcp_upload_files") listeners.push(fn); };
+  const root = new FixtureElement([], "", {"data-gemini-mcp-upload-mode":"input"});
+  const input = new FixtureElement(['uploader > input[type="file"]'], "", {accept:"image/*"},root);
+  const ctx = vm.createContext({
+    addEventListener:on, requestAnimationFrame:()=>1, cancelAnimationFrame:()=>{},
+    document:{hidden:true,documentElement:root,addEventListener:on,querySelector:root.querySelector.bind(root),querySelectorAll:root.querySelectorAll.bind(root)},
+    performance:{now:()=>100},MessageChannel,setTimeout,clearTimeout,Event,atob,File,
+    DataTransfer:class {items={add:vi.fn()};files=[];},
+  });
+  ctx.window=ctx;
+  vm.runInContext(await readFile("extension/page-awake.js", "utf8"),ctx);
+  ctx.__geminiMcpPendingFiles=[{name:"one.jpg",mimeType:"image/jpeg",base64:"YQ=="}];
+  for(const listener of listeners.reverse()) listener();
+  expect(input.dispatchEvent).toHaveBeenCalledTimes(2); // input + change, once
+  expect(root.getAttribute("data-gemini-mcp-upload-ok")).toBe("input");
+});
+
+it("routes an image batch to the active editor rather than a detached uploader", async () => {
+  const {body,dispatch} = await contentFixture();
+  const input = new FixtureElement(['uploader > input[type="file"]'], "", {accept:"image/*"}, body);
+  const shell = new FixtureElement(["input-area-v2"], "", {}, body);
+  const editor = new FixtureElement(['rich-textarea div.ql-editor[contenteditable="true"]'], "", {}, shell);
+  let pasted = 0;
+  editor.dispatchEvent.mockImplementation((event:{type:string,clipboardData?:{files:unknown[]}}) => {
+    if(event.type !== "paste") return true;
+    pasted++;
+    for(const file of event.clipboardData!.files) new FixtureElement(["uploader-file-preview"],"编辑图片 移除附件",{},shell);
+    return false;
+  });
+  const files = ["left.jpg","right.jpg"].map(name => ({name,mimeType:"image/jpeg",base64:"YQ=="}));
+  await expect(dispatch({action:"upload_files",files})).resolves.toEqual({uploaded:2});
+  expect(pasted).toBe(1);
+  expect(input.dispatchEvent).not.toHaveBeenCalled();
+});
+
+it.each(["pointerdown", "click", "ignored"])("sends only once on a background composer (%s)", async mode => {
+  const {body, dispatch} = await contentFixture();
+  const editor = new FixtureElement(['rich-textarea div.ql-editor[contenteditable="true"]'], "", {}, body);
+  const button = new FixtureElement(['button.send-button:not([disabled]):not([aria-disabled="true"])'], "", {"aria-label":"发送"}, body);
+  editor.dispatchEvent.mockImplementation((e: {type?:string}) => {
+    if(e.type === "paste") editor.textContent = "test message";
+    return false;
+  });
+  const events: string[] = [];
+  const submit = () => {
+    editor.textContent = "";
+    new FixtureElement(["user-query"], "test message", {}, body);
+  };
+  button.dispatchEvent.mockImplementation((e: {type:string}) => {
+    events.push(e.type);
+    if(mode === e.type) submit();
+    return true;
+  });
+  button.click.mockImplementation(() => {
+    if(mode === "click" && events.includes("pointerdown") && events.includes("pointerup")) submit();
+  });
+  const request = dispatch({action:"submit_prompt",prompt:"test message"});
+  if(mode === "ignored") await expect(request).rejects.toThrow(/did not submit/);
+  else await expect(request).resolves.toMatchObject({prevUserCount:0});
+  expect(button.click).toHaveBeenCalledTimes(mode === "pointerdown" ? 0 : 1);
+  expect(events.filter(e=>e === "pointerdown")).toHaveLength(1);
 });
 
 it("submits a 600+ char multiline prompt without doubling when Quill <p><br></p> adds extra innerText newlines", async () => {
@@ -1145,6 +1292,62 @@ it("serializes same-sessionKey fast asks, forwards cancelFastGenerate on stopJob
   await manager.submitAsk({ prompt: "Draw", downloadImagesDir: "C:/tmp/imgs", wait: false });
   expect((driver.fastGenerate as ReturnType<typeof vi.fn>).mock.calls.length).toBe(beforeCalls);
   expect(driver.submitPrompt).toHaveBeenCalledOnce();
+});
+
+it.each(["read-async", "read-sync", "draw-sync"])("keeps image-only requests on one transport (%s)", async kind => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "gemini-refs-"));
+  const fastGenerate = vi.fn(async () => ({text:"first and second", reportedModel:"Neon", temporaryActive:true,
+    conversationId:null,url:"https://gemini.google.com/app",images:[]}));
+  const ensureReady = vi.fn(async () => { throw new Error("unexpected DOM replay"); });
+  const manager = new JobManager({connectionMode:"extension",config:{appUrl:"https://gemini.google.com/app",outputRoot:dir},fastGenerate,ensureReady} as unknown as GeminiDriver,new SessionStore(path.join(dir,"sessions.json")));
+  try {
+    const files = ["left.png", "right.png"].map(f=>path.join(dir,f));
+    for (const f of files) await writeFile(f,Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=","base64"));
+    const drawing = kind === "draw-sync";
+    const res = await manager.submitAsk({prompt:drawing ? "Draw" : "Describe",files,wait:kind !== "read-async",isolation:"temporary",
+      ...(drawing ? {feature:"create_image" as const,downloadImagesDir:path.join(dir,"out")} : {includeImagesInline:true})});
+    const done = kind === "read-async" ? await manager.pollJob(res.job!.jobId,{waitMs:2000}) : res.job!;
+    expect(done.status).toBe(drawing ? "failed" : "completed");
+    expect(done.response?.markdown).toContain("first and second");
+    expect(fastGenerate).toHaveBeenCalledOnce();
+    expect(ensureReady).not.toHaveBeenCalled();
+  } finally {
+    manager.dispose();
+    await rm(dir,{recursive:true,force:true});
+  }
+});
+
+it.each(["image", "empty", "bad-bytes", "bad-inline"])("async create_image returns a pollable download without DOM replay (%s)", async kind => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "gemini-image-"));
+  const base64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  const fastGenerate = vi.fn(async () => ({
+    text: "result", reportedModel: "Neon", temporaryActive: true, conversationId: null,
+    url: "https://gemini.google.com/app", images: kind === "empty" ? [] : [{
+      url: "https://example.invalid/result.png", mimeType: "image/png", base64: kind === "image" ? base64 : "YQ==",
+    }],
+  }));
+  const submitPrompt = vi.fn();
+  const manager = new JobManager({connectionMode:"extension", config:{appUrl:"https://gemini.google.com/app",outputRoot:dir}, fastGenerate, submitPrompt} as unknown as GeminiDriver, new SessionStore(path.join(dir,"sessions.json")));
+  try {
+    const files = ["a.png", "b.png"].map(f=>path.join(dir,f));
+    for (const f of files) await writeFile(f, Buffer.from(base64,"base64"));
+    const result = await manager.submitAsk({prompt:"Draw",feature:"create_image",files,wait:false,isolation:"temporary",...(kind === "bad-inline" ? {includeImagesInline:true} : {downloadImagesDir:path.join(dir,"out")})});
+    expect(result.job?.transport).toBe("fast_rpc");
+    const done = await manager.pollJob(result.job!.jobId,{waitMs:2000});
+    expect(fastGenerate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({fetchImages:true,files:[expect.objectContaining({name:"a.png"}),expect.objectContaining({name:"b.png"})]}));
+    expect(submitPrompt).not.toHaveBeenCalled();
+    if (kind === "image") {
+      expect(done.status).toBe("completed");
+      expect(done.response?.savedImages).toHaveLength(1);
+      expect((await readFile(done.response!.savedImages![0].path)).toString("base64")).toBe(base64);
+    } else {
+      expect(done.status).toBe("failed");
+      expect(done.error).toMatch(/image/i);
+    }
+  } finally {
+    manager.dispose();
+    await rm(dir,{recursive:true,force:true});
+  }
 });
 
 it("auto-heals a stale sessionKey when Gemini Web reports CONVERSATION_NOT_FOUND", async () => {

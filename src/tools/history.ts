@@ -4,7 +4,7 @@ import type { JobManager } from "../core/job-manager.js";
 import { finalizeExtraction, stripGeminiCites } from "../core/markdown.js";
 import type { GeminiDriver } from "../drivers/types.js";
 import type { CodeBlock } from "../types.js";
-import { errorToolResult, isGatedStatus, okToolResult } from "./helpers.js";
+import { errorToolResult, formatPublicSessionSnapshot, isGatedStatus, okToolResult } from "./helpers.js";
 
 const FENCED_CODE_RE = /```([a-zA-Z0-9_+#.-]*)\n([\s\S]*?)```/g;
 const FAST_CODE_MARKER_RE =
@@ -203,17 +203,26 @@ export function registerHistoryTools(
     },
     async ({ limit, query }) => {
       try {
-        const lease = await jobManager.withExclusiveLease("list_conversations", async () => {
+        const listOnce = async () => {
           const res = await driver.listConversations({ limit, query });
           if (res.gateSnapshot) {
             return okToolResult({ ok: false, session: res.gateSnapshot, conversations: [] });
           }
+          const rawSession = await driver.inspectSession({ ensureOpen: false });
           return okToolResult({
             ok: true,
-            session: await driver.inspectSession({ ensureOpen: false }),
+            session: formatPublicSessionSnapshot(rawSession, driver, { ensureOpen: false }),
             conversations: res.conversations,
           });
-        });
+        };
+
+        // Both zero-tab list RPCs require the live app and extension >= 2.4.
+        // Legacy drivers navigate the sidebar and must respect the DOM lease.
+        if (driver.supportsZeroTabListModels?.()) {
+          return await listOnce();
+        }
+
+        const lease = await jobManager.withExclusiveLease("list_conversations", listOnce);
         if (lease.acquired) return lease.value;
         return okToolResult({
           ok: false, busy: true, activeJobId: lease.activeJobId, conversations: [],

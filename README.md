@@ -9,6 +9,8 @@
 
 [简体中文](README.zh-CN.md) | English
 
+> **Multi-profile backup:** see the [orchestrator restore guide](orchestrator/README.md) for the Chrome pool, queue, dashboard and DSH / AGY adapters (Node 24). The walkthrough below is for standalone mode; do not run onboarding in pool mode.
+
 A **zero-tab, minimal-permission Gemini Web App MCP bridge + turnkey Antigravity (AGY) plugin** that lets local AI coding agents (Antigravity, Claude Code, Codex, Cursor, Windsurf, etc.) reuse your signed-in **Gemini Web App** subscription (`https://gemini.google.com/app`)—with **no API key**, **no cookie export**, **no Chrome CDP flags**, **zero popups**, **zero focus stealing**, plus **Gemini 4 Native `/skills` cloud sync** and **one-command account switching (`npm run onboard`)**.
 
 > **Disclaimer**: This is an unofficial community tool and is not affiliated with or endorsed by Google. It reuses your local signed-in browser session and non-public Gemini Web endpoints, which Google may change at any time. Intended strictly for personal local development and research—never use it to bypass login, CAPTCHA, rate limits, or Google's Terms of Service.
@@ -18,9 +20,9 @@ A **zero-tab, minimal-permission Gemini Web App MCP bridge + turnkey Antigravity
 ## Highlights (v2.12.0)
 
 - **Silent Zero-Tab Execution**: Prompts, file/directory uploads (small text files `<=64KB` auto-inlined), `create_image` (use `downloadImagesDir` to save images to disk), NotebookLM lookups, and usage checks run directly inside the MV3 Service Worker—no new windows, no tab switching, no focus stealing.
-- **Native Gemini 4 `/skills` Cloud Sync**: Manage cloud Skills zero-tab with zero popups. The 5 built-in specialist skills stay hosted with `enabled: false` by default and mount only when explicitly requested (e.g., `gemId: "agy-code-auditor"`), keeping your everyday Gemini Web chats 100% unpolluted (never touches global Saved Info).
+- **Native Gemini 4 `/skills` Cloud Sync**: Manage cloud Skills zero-tab with zero popups. The 7 built-in specialist skills stay hosted with `enabled: false` by default and mount only when explicitly requested (e.g., `gemId: "agy-code-auditor"`), keeping your everyday Gemini Web chats 100% unpolluted (never touches global Saved Info).
 - **Zero-Residue Cleanup & Clear Model Tiers**: One-shot asks use temporary chats plus a durable cleanup queue so your Gemini sidebar stays clean. Generous timeouts by tier: `Carbon` (Web UI **Code & complex**, 420s default), `Neon` (Web UI **Pro / Deeper analysis**, alias `"Pro"`, 300s default), and `Hydrogen` (Web UI **Fast / Everyday help**, alias `"Fast"`). Supports lock-free parallel runs, 135s sync-to-async handoff, and `GEMINI_AUTH_USER_POOL=0,1` multi-account failover.
-- **Turnkey Antigravity Plugin + One-Command Account Switch**: Ships 5 ready-to-use specialist cloud skills and a cross-platform `npm run onboard` command that starts the daemon, clears stale session caches, checks quota, and syncs all 5 skills in one shot whenever you switch Google accounts.
+- **Turnkey Antigravity Plugin + One-Command Account Switch**: Ships 7 ready-to-use specialist cloud skills and a cross-platform `npm run onboard` command that starts the daemon, clears stale session caches, checks quota, and syncs all 7 skills in one shot whenever you switch Google accounts.
 
 ```mermaid
 flowchart LR
@@ -126,15 +128,17 @@ No need to memorize the 19 tool names—just prompt your agent naturally:
 
 ---
 
-## Built-In Cloud Specialist Skills (5, Default `enabled: false`)
+## Built-In Cloud Specialist Skills (7, Default `enabled: false`)
 
 | `gemId` (slug) | Recommended Model (Web UI Tier) | Focus |
 | --- | --- | --- |
-| `agy-memory-distiller` | `Carbon` (Code & complex) | Deduplicates and distills workspace `MEMORY.md` / `LEARNINGS.md` |
+| `agy-memory-distiller` | `Neon` (Pro) | Deduplicates and distills workspace `MEMORY.md` / `LEARNINGS.md` |
 | `agy-evidence-scout` | `Neon` (Pro / Deeper analysis) | Primary-source research (GitHub, papers, official docs with links & conflicts) |
-| `agy-code-auditor` | `Carbon` (Code & complex) | Independent code & security second opinion (`P0/P1/P2` + `Gate Verdict`) |
-| `agy-prose-critic` | `Carbon` (Code & complex) | Editorial critique for AI clichés and stiffness (reports symptoms only) |
-| `agy-continuity-checker` | `Carbon` (Code & complex) | Paired with NotebookLM (`notebookIds`) to audit large engineering specs, architecture docs, or long-form lore for contradictions |
+| `agy-code-auditor` | `Neon` (Pro) | Independent code & security second opinion (`P0/P1/P2` + `Gate Verdict`) |
+| `agy-prose-critic` | `Neon` (Pro) | Editorial critique for AI clichés and stiffness (reports symptoms only) |
+| `agy-continuity-checker` | `Neon` (Pro) | Paired with NotebookLM (`notebookIds`) to audit large engineering specs, architecture docs, or long-form lore for contradictions |
+| `agy-local-architect` | `Neon` | Architecture analysis and draft patches |
+| `agy-log-compactor` | `Hydrogen` | Test logs and document summaries |
 
 ---
 

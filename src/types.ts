@@ -27,6 +27,8 @@ export interface SessionSnapshot {
   connectionMode: ConnectionMode;
   temporaryActive?: boolean;
   isolatedTabId?: number;
+  isolatedTabOpen?: boolean;
+  transport?: "zero_tab_fast_rpc" | "dom";
   actionRequired?: string;
   errorDetail?: string;
 }
@@ -166,6 +168,53 @@ export interface UsageSnapshot {
   fetchedAt: number;
   cached?: boolean;
   error?: string;
+}
+
+export type TokenAuthStatus =
+  | "unknown"
+  | "valid"
+  | "refreshing"
+  | "expired"
+  | "needs_login"
+  | "needs_human_verification"
+  | "error";
+
+export interface TokenStatusSnapshot {
+  authSlot: number;
+  slotLabel: string;
+  status: TokenAuthStatus;
+  hasToken: boolean;
+  expired: boolean;
+  tokenPreview: string | null;
+  updatedAt: number | null;
+  expiresAt: number | null;
+  remainingMs: number;
+  source: string | null;
+  bl: string | null;
+  lastAutoRefreshAt: number | null;
+  autoRefreshCount: number;
+  lastError: string | null;
+  lastFailureAt: number | null;
+  inCooldown: boolean;
+  cooldownRemainingMs: number;
+  everSucceeded: boolean;
+  usageSummary?: {
+    subscriptionTier: string | null;
+    windows: UsageWindow[];
+    fetchedAt: number;
+  };
+}
+
+export interface TokenRefreshResult {
+  ok: boolean;
+  status: TokenAuthStatus;
+  source: string | null;
+  authSlot: number;
+  slotLabel: string;
+  elapsedMs: number;
+  error?: string;
+  tokenStatus: TokenStatusSnapshot;
+  usage?: UsageSnapshot;
 }
 
 export interface PreparedUploadFile {

@@ -88,7 +88,8 @@
     }
     input[type="text"],
     input[type="password"],
-    input[type="number"] {
+    input[type="number"],
+    select {
       width: 100%;
       padding: 6px 8px;
       border-radius: 6px;
@@ -124,7 +125,73 @@
       border-color: var(--accent);
       color: #fff;
     }
-    button:hover { opacity: 0.92; }
+    button.warn-btn {
+      background: var(--warn);
+      border-color: var(--warn);
+      color: #fff;
+    }
+    button:hover:not(:disabled) { opacity: 0.92; }
+    button:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 6px;
+    }
+    .card-title-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 600;
+      font-size: 12px;
+    }
+    .slot-badge {
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-size: 10px;
+      font-weight: 600;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .context-note {
+      font-size: 11px;
+      padding: 5px 7px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--muted);
+      margin-top: 6px;
+      line-height: 1.4;
+    }
+    .context-note.ok {
+      border-color: var(--ok);
+      color: var(--ok);
+    }
+    .context-note.warn {
+      border-color: var(--warn);
+      color: var(--warn);
+    }
+    .mismatch-row {
+      margin-top: 6px;
+      padding: 6px 7px;
+      border-radius: 6px;
+      border: 1px solid var(--warn);
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .mismatch-text {
+      font-size: 11px;
+      color: var(--warn);
+      line-height: 1.35;
+    }
     .meta {
       font-size: 11px;
       color: var(--muted);
@@ -136,7 +203,11 @@
       margin-top: 6px;
       min-height: 15px;
       color: var(--muted);
+      word-break: break-word;
     }
+    .msg.ok { color: var(--ok); }
+    .msg.warn { color: var(--warn); }
+    .msg.err { color: var(--err); }
   </style>
 </head>
 <body>
@@ -149,8 +220,29 @@
   </div>
 
   <div class="card">
+    <div class="card-header">
+      <div class="card-title-group">
+        <span data-i18n="sessionTokenTitle">Gemini Session Token</span>
+        <span id="token-slot-badge" class="slot-badge">/app</span>
+      </div>
+      <span id="token-pill" class="pill">Checking...</span>
+    </div>
+    <div id="token-meta" class="meta">Checking session token status...</div>
+    <div id="page-context" class="context-note">Checking current tab...</div>
+    <div id="slot-mismatch-row" class="mismatch-row" style="display: none;">
+      <div id="slot-mismatch-text" class="mismatch-text"></div>
+      <button id="switch-slot-refresh-btn" class="warn-btn">Switch &amp; Refresh</button>
+    </div>
+    <div class="row" style="margin-top: 8px;">
+      <button id="refresh-token-btn" class="primary" data-i18n="refreshTokenBtn">Refresh Token</button>
+      <button id="reload-sync-btn" data-i18n="openGeminiBtn">Open Gemini</button>
+    </div>
+    <div id="token-feedback" class="msg"></div>
+  </div>
+
+  <div class="card">
     <div class="row" style="margin-bottom: 10px;">
-      <button id="import-btn" class="primary" data-i18n="importBtn">Import bridge.json</button>
+      <button id="import-btn" data-i18n="importBtn">Import bridge.json</button>
       <button id="auto-load-btn" data-i18n="autoLoadBtn">Load Local Config</button>
       <input id="import-file" type="file" accept=".json,application/json" style="display: none;" />
     </div>
@@ -167,6 +259,14 @@
         <label for="auth-user" data-i18n="authUserLabel">Account Slot (/u/N, optional)</label>
         <input id="auth-user" type="text" placeholder="Blank for default /app" />
       </div>
+    </div>
+    <div class="field">
+      <label for="account-tier" data-i18n="accountTierLabel">Subscription Tier</label>
+      <select id="account-tier">
+        <option value="pro">Pro (Neon / Hydrogen)</option>
+        <option value="ultra">Ultra (Carbon / Neon / Hydrogen)</option>
+        <option value="auto">Auto</option>
+      </select>
     </div>
     <div class="field">
       <label for="token" data-i18n="tokenLabel">Pairing Token (or paste full bridge.json)</label>

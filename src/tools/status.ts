@@ -5,7 +5,7 @@ import { z } from "zod";
 import { validateSafeOutputPath } from "../core/artifacts.js";
 import type { JobManager } from "../core/job-manager.js";
 import type { GeminiDriver } from "../drivers/types.js";
-import { errorToolResult, okToolResult } from "./helpers.js";
+import { errorToolResult, formatPublicSessionSnapshot, okToolResult } from "./helpers.js";
 
 const STATUS_INPUT = {
   ensureOpen: z
@@ -20,6 +20,15 @@ const STATUS_INPUT = {
     .boolean()
     .default(false)
     .describe("Include zero-tab 5h/7d usage quota (30s cache)."),
+  authUser: z
+    .string()
+    .regex(/^\d+$/)
+    .optional()
+    .describe("Optional Google multi-account slot index (/u/N) for token status/refresh."),
+  refreshToken: z
+    .boolean()
+    .default(false)
+    .describe("Force refresh Gemini session XSRF token (with silent background recovery if expired)."),
 };
 
 const USAGE_INPUT = {
@@ -73,7 +82,8 @@ export function registerStatusTools(
     "gemini_status",
     {
       title: "Gemini App Status",
-      description: "Inspect extension/tab connection, auth/verification state, active jobs, and optional usage quota.",
+      description:
+        "Inspect extension/tab connection, auth/verification state, active jobs, and optional usage quota. Zero-tab extension mode requires no isolated tab; call gemini_ask directly for normal work (fast offline fallback is built in) and use gemini_status only for explicit diagnostics.",
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -82,39 +92,71 @@ export function registerStatusTools(
       },
       inputSchema: STATUS_INPUT,
     },
-    async ({ ensureOpen, bringToFront, includeUsage }) => {
+    async ({ ensureOpen, bringToFront, includeUsage, authUser, refreshToken }) => {
       try {
-        const session = await driver.inspectSession({ ensureOpen, bringToFront });
+        const rawSession = await driver.inspectSession({ ensureOpen, bringToFront });
+        const diag = driver.getDiagnostics();
+        const publicSession = formatPublicSessionSnapshot(rawSession, driver, { ensureOpen });
+        const zeroTabReady =
+          driver.connectionMode === "extension" && Boolean(diag.extensionConnected);
+        const ready =
+          publicSession.status === "ready" ||
+          publicSession.status === "generating" ||
+          publicSession.status === "awaiting_research_plan";
         const activeJobId = jobManager.getActiveJobId();
         const activeDomJobIds = jobManager.getActiveDomJobIds();
         const activeFastJobIds = jobManager.getActiveFastJobIds();
         const { activeJobs, recentJobs } = jobManager.getJobSummaries();
-        const usage =
-          includeUsage && driver.getUsage
-            ? await driver.getUsage().catch((err) => ({
-                ok: false,
-                windows: [],
-                fetchedAt: Date.now(),
-                error: err instanceof Error ? err.message : String(err),
-              }))
+        const tokenRefresh =
+          refreshToken && zeroTabReady && driver.refreshTokens
+            ? await driver
+                .refreshTokens({
+                  authUser,
+                  allowTabRefresh: true,
+                  verifyUsage: includeUsage,
+                })
+                .catch((err) => ({
+                  ok: false,
+                  status: "error" as const,
+                  source: null,
+                  authSlot: authUser ? Number.parseInt(authUser, 10) : 0,
+                  slotLabel: authUser && Number.parseInt(authUser, 10) > 0 ? `/u/${authUser}` : "/app",
+                  elapsedMs: 0,
+                  error: err instanceof Error ? err.message : String(err),
+                }))
             : undefined;
+        const tokenStatus =
+          tokenRefresh && "tokenStatus" in tokenRefresh && tokenRefresh.tokenStatus
+            ? tokenRefresh.tokenStatus
+            : zeroTabReady && driver.getTokenStatus
+              ? await driver.getTokenStatus({ authUser }).catch(() => undefined)
+              : undefined;
+        const usage =
+          tokenRefresh && "usage" in tokenRefresh && tokenRefresh.usage
+            ? tokenRefresh.usage
+            : includeUsage && driver.getUsage
+              ? await driver.getUsage({ authUser }).catch((err) => ({
+                  ok: false,
+                  windows: [],
+                  fetchedAt: Date.now(),
+                  error: err instanceof Error ? err.message : String(err),
+                }))
+              : undefined;
         const cleanup = await jobManager.getCleanupDiagnostics();
         return okToolResult({
-          ok:
-            session.status === "ready" ||
-            session.status === "generating" ||
-            session.status === "awaiting_research_plan" ||
-            (!ensureOpen &&
-              session.status === "disconnected" &&
-              Boolean(driver.getDiagnostics().extensionConnected)),
+          ok: ready,
+          ready,
+          zeroTabReady,
           ...(activeJobId ? { activeJobId } : {}),
           ...(activeDomJobIds.length > 0 ? { activeDomJobIds } : {}),
           ...(activeFastJobIds.length > 0 ? { activeFastJobIds } : {}),
           ...(activeJobs.length > 0 ? { activeJobs } : {}),
           ...(recentJobs.length > 0 ? { recentJobs } : {}),
-          diagnostics: driver.getDiagnostics(),
+          diagnostics: diag,
           cleanup,
-          session,
+          session: publicSession,
+          ...(tokenStatus ? { tokenStatus } : {}),
+          ...(tokenRefresh ? { tokenRefresh } : {}),
           ...(usage ? { usage } : {}),
         });
       } catch (err) {

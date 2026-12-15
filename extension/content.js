@@ -2004,8 +2004,26 @@
       return dt;
     };
 
+    const imageBatch = preparedFiles.every(f => f.mimeType?.toLowerCase().startsWith("image/"));
+    if (imageBatch && isLiveGeminiHost && document.readyState) {
+      dispatchCrossWorldEvent("__gemini_mcp_image_begin");
+      await waitForUi(() => document.readyState === "complete" && findModelSwitcherTrigger(), 7000);
+      await unthrottledSleep(900);
+    }
     const readUploadPreviews = () => {
-      const raw = Array.from(document.querySelectorAll(SELECTORS.uploadPreview.join(", ")));
+      const live = imageBatch && queryFirstVisible(SELECTORS.composer);
+      const scope = live && (live.closest?.(".text-input-field") || live.closest?.("#composer-area") || live.closest?.("input-area-v2") || live.closest?.("input-container"));
+      const container = scope || document;
+      const raw = Array.from(container.querySelectorAll(SELECTORS.uploadPreview.join(", ")));
+      if (imageBatch) {
+        // Gemini groups several tiles in one wrapper. Count distinct cards,
+        // then use one remove button per image when the cards have no names.
+        const cards = Array.from(container.querySelectorAll('uploader-file-preview, .file-preview, [data-test-id="file-preview"], .file-preview-container, .attachment-preview-wrapper > *'));
+        const leaves = cards.filter(el => !cards.some(other => other !== el && el.contains(other)));
+        const remove = Array.from(container.querySelectorAll('button[aria-label*="移除附件"], button[aria-label*="Remove attachment" i], [role="button"][aria-label*="移除附件"], [role="button"][aria-label*="Remove attachment" i]'));
+        if (remove.length > leaves.length) return remove.map(el => ({el, label: el.getAttribute("aria-label") || ""}));
+        if (leaves.length) raw.splice(0, raw.length, ...leaves);
+      }
       const topLevel = raw.filter(
         (el, _, arr) => !arr.some((other) => other !== el && typeof other.contains === "function" && other.contains(el)),
       );
@@ -2041,8 +2059,32 @@
     const initialScottyUploads = isLiveGeminiHost ? countCompletedScottyUploads() : 0;
     const initialPreviewCount = readUploadPreviews().length;
     const expectedNames = preparedFiles.map((f) => f.name.toLowerCase());
+    const initialBanner = imageBatch ? findVisibleBannerText() : null;
+    const hasUploadError = () => {
+      const banner = findVisibleBannerText();
+      return Boolean(banner && (banner !== initialBanner || /failed|error|失败|错误/i.test(banner)));
+    };
     const arePreviewsConfirmed = () => {
       const current = readUploadPreviews();
+      if (imageBatch) {
+        if (initialPreviewCount || current.length !== expectedNames.length) return false;
+        for (const {el} of current) {
+          const thumb = el.querySelector?.('img[loading="lazy"]');
+          if (thumb && thumb.loading === "lazy") thumb.loading = "eager";
+        }
+        const pending = [...expectedNames];
+        for (const {el, label} of current) {
+          const text = label.toLowerCase();
+          const index = pending.findIndex(n => text.includes(n) ||
+            (n.length > 20 && text.includes(n.slice(0, 16)) && !/\.(?:jpe?g|webp|png|gif|avif|bmp)\b/i.test(text)));
+          if (index >= 0) { pending.splice(index, 1); continue; }
+          // Reject mismatched named files; an anonymous tile needs positive UI evidence.
+          if (/\.(?:jpe?g|webp|png|gif|avif|bmp|pdf|txt)\b/i.test(text)) return false;
+          if (!/(?:移除附件|移除文件|编辑图片|remove (?:attachment|file)|edit image)/i.test(text) &&
+              !el.querySelector?.('img[src^="blob:"], img[src^="data:image/"]')) return false;
+        }
+        return true;
+      }
       if (current.length < initialPreviewCount + expectedNames.length) return false;
       const joined = current.map((p) => p.label.toLowerCase()).join(" | ");
       return expectedNames.every((n) => {
@@ -2136,9 +2178,11 @@
       if (!hasMainHook || !root) return false;
       root.removeAttribute("data-gemini-mcp-upload-ok");
       root.setAttribute("data-gemini-mcp-upload-mode", mode);
-      const evtInit = { bubbles: true, composed: true };
+      // Document capture handles the command. Do not bubble to an older
+      // window listener or retry if the first handler consumed the mode.
+      const evtInit = { bubbles: false, composed: true };
       root.dispatchEvent?.(new CustomEvent("__gemini_mcp_upload_files", evtInit));
-      if (mode !== "clear" && !root.getAttribute("data-gemini-mcp-upload-ok")) {
+      if (root.getAttribute("data-gemini-mcp-upload-mode") === mode) {
         window.dispatchEvent(new CustomEvent("__gemini_mcp_upload_files"));
       }
       return Boolean(root.getAttribute("data-gemini-mcp-upload-ok"));
@@ -2148,7 +2192,10 @@
     // Upload & tools is open. Always open it on upload (even if stale <uploader> inputs from a prior SPA
     // route still exist in the DOM) so we attach to the live composer's UploaderComponent!
     let openedToolsBtn = null;
-    if (document.querySelector?.("simplified-input-menu")) {
+    const editor = imageBatch && queryFirstVisible(SELECTORS.composer);
+    const activeArea = editor && editor.closest?.("input-area-v2, input-container, #composer-area");
+    const imageEditor = activeArea && typeof ClipboardEvent === "function" && editor;
+    if (!imageEditor && document.querySelector?.("simplified-input-menu")) {
       const toolsBtn = queryFirstVisible(SELECTORS.toolsDrawerButton);
       if (toolsBtn) {
         openedToolsBtn = toolsBtn;
@@ -2175,20 +2222,34 @@
     }
 
     try {
+      if (imageBatch && initialPreviewCount) throw new Error("Existing image previews in composer; refusing to mix attachments.");
       let attached = false;
-      if (hasMainHook) {
+      // Once a batch is dispatched, a missing filename or a slow thumbnail is
+      // not evidence that the upload failed. Never replay it on another input.
+      const canSend = () => !(imageBatch && attached) && !arePreviewsConfirmed();
+      if (imageEditor) {
+        placeSelectionInEditor(imageEditor, false);
+        await nextUnthrottledTick();
+        const handled = !imageEditor.dispatchEvent(new ClipboardEvent("paste", {
+          clipboardData: makeDataTransfer(), bubbles: true, cancelable: true, composed: true,
+        }));
+        attached = handled || Boolean(await waitForUi(() => readUploadPreviews().length ||
+          document.querySelector(SELECTORS.uploadSpinner.join(", ")) ||
+          countCompletedScottyUploads() > initialScottyUploads, 1500));
+      }
+      if (!attached && hasMainHook) {
         // Primary live path: construct File & DataTransfer directly in MAIN world (bypassing Blink Isolated World boundary)
         if (triggerMainUpload("input")) {
           attached = true;
           await waitForUi(arePreviewsConfirmed, 3500);
         }
-        if (!arePreviewsConfirmed() && triggerMainUpload("drop")) {
+        if (canSend() && triggerMainUpload("drop")) {
           attached = true;
           await waitForUi(arePreviewsConfirmed, 3500);
         }
       }
 
-      const directInput = !arePreviewsConfirmed() ? pickBestFileInput() : null;
+      const directInput = canSend() ? pickBestFileInput() : null;
       if (directInput) {
         assignToInput(directInput);
         attached = true;
@@ -2197,7 +2258,7 @@
 
       // Strategy 2: Silently click Gemini's "+" upload trigger + "Upload files" while
       // MAIN-world page-awake.js intercepts HTMLInputElement.prototype.click (zero OS dialog!)
-      if (!arePreviewsConfirmed() && hasMainHook) {
+      if (canSend() && hasMainHook) {
         const trigger = queryFirstVisible(SELECTORS.uploadTrigger);
         if (trigger) {
           root.setAttribute("data-gemini-mcp-intercept-file", "1");
@@ -2248,7 +2309,7 @@
       }
 
       // Strategy 3: Clipboard paste + fresh-DataTransfer drag-and-drop fallback
-      if (!arePreviewsConfirmed()) {
+      if (canSend()) {
         const composer = queryFirstVisible(SELECTORS.composer);
         if (composer && typeof ClipboardEvent !== "undefined") {
           composer.dispatchEvent(
@@ -2263,7 +2324,7 @@
         }
       }
 
-      if (!arePreviewsConfirmed() && typeof DragEvent !== "undefined") {
+      if (canSend() && typeof DragEvent !== "undefined") {
         if (!triggerMainUpload("drop")) {
           const dropTarget =
             document.querySelector?.("[xapfileselectordropzone]") ||
@@ -2301,8 +2362,12 @@
         throw new Error("Could not find file input or composer drop target for upload.");
       }
 
-      // Confirm previews appear with matching filenames
-      const confirmed = Boolean(await waitForUi(arePreviewsConfirmed, isLiveGeminiHost ? 6000 : 4000));
+      if (imageBatch && openedToolsBtn && isToolsMenuOpen()) {
+        closeOpenToolsMenu(openedToolsBtn);
+        await waitForUi(() => !isToolsMenuOpen(), 1500);
+      }
+      // Image tiles may be anonymous. Allow time for rendering, not another upload.
+      const confirmed = Boolean(await waitForUi(arePreviewsConfirmed, imageBatch ? 15000 : isLiveGeminiHost ? 6000 : 4000));
       if (!confirmed) {
         const seenLabels = readUploadPreviews().map((p) => p.label).join(";") || "none";
         const fileInputCount = document.querySelectorAll?.('input[type="file"]')?.length ?? 0;
@@ -2310,7 +2375,7 @@
         const banner = findVisibleBannerText() || "none";
         throw new Error(
           `Timed out waiting for uploaded file preview(s): ${expectedNames.join(", ")} ` +
-          `[initial=${initialPreviewCount}, seen=${seenLabels}, inputs=${fileInputCount}, scotty=${scottyDelta}, hook=${hasMainHook ? 1 : 0}, banner=${banner}]`,
+          `[initial=${initialPreviewCount}, count=${readUploadPreviews().length}, seen=${seenLabels}, inputs=${fileInputCount}, scotty=${scottyDelta}, hook=${hasMainHook ? 1 : 0}, banner=${banner}]`,
         );
       }
 
@@ -2333,13 +2398,17 @@
               )),
           20000,
         );
-        await unthrottledSleep(250);
+        if (imageBatch) dispatchCrossWorldEvent("__gemini_mcp_image_refresh");
+        await unthrottledSleep(imageBatch ? 1200 : 250);
       }
-      const spinDeadline = Date.now() + 25000;
+      const spinDeadline = Date.now() + (imageBatch ? 5000 : 25000);
       while (Date.now() < spinDeadline) {
         nudgeHiddenTimeline();
         if (!isUploadStillInProgress()) {
           if (isLiveGeminiHost) await unthrottledSleep(150);
+          if (imageBatch && (!arePreviewsConfirmed() || isUploadStillInProgress() || hasUploadError())) {
+            throw new Error("Image previews changed or upload failed before submission; refusing to submit.");
+          }
           return { uploaded: preparedFiles.length };
         }
         await unthrottledSleep(150);
@@ -2501,7 +2570,6 @@
       // Clear existing text safely without destroying Quill's Parchment __blot tree
       await clearComposerSafe();
 
-      // Strategy 0: MAIN-world Quill insertText / paste via page-awake.js
       const docRoot = document.documentElement;
       if (docRoot && typeof docRoot.setAttribute === "function" && typeof CustomEvent !== "undefined") {
         docRoot.setAttribute("data-gemini-mcp-prompt", prompt);
@@ -2574,7 +2642,15 @@
       );
     }
 
-    const sendBtn = await waitForUi(findSendButton, 4000);
+    // Upload completion and menu dismissal can replace the submit element.
+    // Let the active composer settle, then reacquire its live button.
+    let sendBtn = await waitForUi(findSendButton, 4000);
+    if (isLiveGeminiHost && sendBtn) {
+      await unthrottledSleep(400);
+      refreshComposer();
+      const scope = composer.closest?.("input-area-v2, input-container, #composer-area");
+      sendBtn = await waitForUi(() => (scope && queryFirstVisible(SELECTORS.sendButton, scope, isCandidateSendButton)) || findSendButton(), 4000);
+    }
     if (!sendBtn) {
       throw new Error("Send button did not become enabled/clickable.");
     }
@@ -2583,77 +2659,33 @@
     }
 
     lastDomMutationPerfMs = performance.now();
-    sendBtn.click();
-    nudgeHiddenTimeline();
-    await nextUnthrottledTick();
-    nudgeHiddenTimeline();
-
-    // On live gemini.google.com, require genuine turn-start evidence (new user-query, new
-    // model-response, stop button, or error banner). Also fire Quill's Enter keybinding in
-    // MAIN world if button.click() was ignored in an unfocused background tab!
-    if (isLiveGeminiHost) {
-      const docRoot = document.documentElement;
-      const hasSubmitted = () => {
-        if (
-          readTurnElements(SELECTORS.userQuery).length > beforeProbe.userCount ||
+    const hasSubmitted = () => {
+      if (readTurnElements(SELECTORS.userQuery).length > beforeProbe.userCount ||
           readTurnElements(SELECTORS.modelResponse).length > beforeProbe.responseCount ||
-          hasAnyVisible(SELECTORS.stopButton)
-        ) {
-          return true;
-        }
-        const banner = findVisibleBannerText();
-        return Boolean(banner && banner !== beforeProbe.bannerText && QUOTA_RE.test(banner));
-      };
-      const fireEnterSubmit = (forceCtrl = false) => {
-        if (forceCtrl && docRoot && typeof docRoot.setAttribute === "function") {
-          docRoot.setAttribute("data-gemini-mcp-enter-mod", "ctrl");
-        }
-        dispatchCrossWorldEvent("__gemini_mcp_press_enter");
-        nudgeHiddenTimeline();
-      };
-      if (!(await waitForUi(hasSubmitted, 350))) {
-        if (readComposer().length === 0) {
-          await waitForUi(hasSubmitted, 4000);
-        } else {
-          fireEnterSubmit(false);
-          if (!(await waitForUi(hasSubmitted, 500)) && readComposer().length > 0) {
-            fireEnterSubmit(true);
-          }
-        }
+          hasAnyVisible(SELECTORS.stopButton)) return true;
+      const banner = findVisibleBannerText();
+      return Boolean(banner && banner !== beforeProbe.bannerText && QUOTA_RE.test(banner));
+    };
+    // Some button implementations commit on pointerdown. Never refill the
+    // editor, replay Enter or click again after an uncertain submission.
+    const ready = () => !hasSubmitted() && composerMatchesExpected() && isCandidateSendButton(sendBtn);
+    if (isLiveGeminiHost && typeof PointerEvent === "function" && typeof MouseEvent === "function") {
+      const box = sendBtn.getBoundingClientRect();
+      const init = { bubbles: true, cancelable: true, composed: true, view: window,
+        pointerType: "mouse", isPrimary: true, pointerId: 1, button: 0,
+        clientX: box.left + box.width / 2, clientY: box.top + box.height / 2 };
+      for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup"]) {
+        if (!ready()) break;
+        const EventType = type.startsWith("pointer") ? PointerEvent : MouseEvent;
+        const accepted = sendBtn.dispatchEvent(new EventType(type, { ...init, buttons: type.endsWith("down") ? 1 : 0 }));
+        if (accepted && type === "mousedown" && ready()) sendBtn.focus?.({preventScroll:true});
       }
-      for (let retry = 0; retry < 3; retry++) {
-        if (await waitForUi(hasSubmitted, 1800)) break;
-        refreshComposer();
-        // If Gemini already cleared the composer, the submission is in flight on the server — do not double-send!
-        if (readComposer().length === 0) {
-          await waitForUi(hasSubmitted, 4000);
-          break;
-        }
-        if (!composerMatchesExpected() && docRoot && typeof docRoot.setAttribute === "function" && typeof CustomEvent !== "undefined") {
-          docRoot.setAttribute("data-gemini-mcp-prompt", prompt);
-          dispatchCrossWorldEvent("__gemini_mcp_inject_prompt");
-          await nextUnthrottledTick();
-          nudgeHiddenTimeline();
-          docRoot.removeAttribute("data-gemini-mcp-prompt");
-          docRoot.removeAttribute("data-gemini-mcp-prompt-ok");
-          await waitForUi(() => composerMatchesExpected() && Boolean(findSendButton()), 2500);
-        }
-        if (!composerMatchesExpected()) {
-          await clearComposerSafe();
-          dispatchPastePrompt();
-          await waitForUi(() => composerMatchesExpected() && Boolean(findSendButton()), 2500);
-        }
-        fireEnterSubmit(true);
-        if (await waitForUi(hasSubmitted, 900)) break;
-        const retryBtn = await waitForUi(findSendButton, 1200);
-        if (!retryBtn) break;
-        lastDomMutationPerfMs = performance.now();
-        retryBtn.click();
-        nudgeHiddenTimeline();
-      }
-      if (!hasSubmitted() && readComposer().length > 0) {
-        throw new Error("Gemini composer did not submit the prompt in the background tab.");
-      }
+      await nextUnthrottledTick();
+    }
+    if (ready()) sendBtn.click();
+    nudgeHiddenTimeline();
+    if (isLiveGeminiHost && !(await waitForUi(hasSubmitted, 18000)) && readComposer().length > 0) {
+      throw new Error("Gemini composer did not submit the prompt in the background tab. No automatic replay. render=" + document.documentElement?.getAttribute?.("data-gemini-image-render"));
     }
 
     // Keep delayed submissions pollable under the server's existing job lease.
@@ -2778,10 +2810,24 @@
           return await selectModel(message.model);
         case "set_feature":
           return await setFeature(message.feature);
-        case "upload_files":
-          return await uploadFiles(message.files || []);
+        case "upload_files": {
+          const files = message.files || [];
+          const images = message.__claimManagedTab && files.length && files.every(f => f.mimeType?.toLowerCase().startsWith("image/"));
+          let ready = false;
+          try {
+            const result = await uploadFiles(files);
+            ready = result.uploaded === files.length;
+            return result;
+          } finally {
+            if (images && !ready) dispatchCrossWorldEvent("__gemini_mcp_image_end");
+          }
+        }
         case "submit_prompt":
-          return await submitPrompt(message.prompt || "");
+          try {
+            return await submitPrompt(message.prompt || "");
+          } finally {
+            if (message.__claimManagedTab) dispatchCrossWorldEvent("__gemini_mcp_image_end");
+          }
         case "confirm_research_plan":
           return await confirmResearchPlan();
         case "stop_generation":

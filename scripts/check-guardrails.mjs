@@ -76,20 +76,10 @@ for (const [name, cmd] of Object.entries(pkg.scripts || {})) {
 
 // 4. Open-source hygiene: forbid hardcoded local user home paths and personal identifiers across tracked files
 const personalPathRe = /C:\\Users\\[A-Za-z0-9._'-]+|C:\/Users\/[A-Za-z0-9._'-]+/i;
-const personalIdentRe = new RegExp(
-  [
-    "mariah",
-    "nariahlamb31",
-    "nvm4w",
-    "python313",
-    "fanqie",
-    "tavernweave",
-    "zhihu-creator",
-    "agy-purge",
-    "aharou",
-  ].join("|"),
-  "i",
-);
+// Keep private names out of source. Extra local checks are opt-in.
+const privateNames = (process.env.BRIDGE_PRIVATE_NAMES || "").split(",")
+  .map((s) => s.trim().toLowerCase()).filter(Boolean);
+const personalIdentRe = /(?:[a-z]:[\\/]+(?:Users|Documents and Settings)[\\/]+|\/(?:home|Users)\/)[\w.'-]+|[\w.+-]+@(?:gmail|outlook|hotmail|qq)\.com\b/i;
 
 function collectTextFiles(dir, acc = []) {
   if (!fs.existsSync(dir)) return acc;
@@ -113,11 +103,13 @@ for (const full of collectTextFiles(rootDir)) {
   const rel = path.relative(rootDir, full).replace(/\\/g, "/");
   if (rel === "package-lock.json" || rel === "extension/local-config.json") continue;
   const content = fs.readFileSync(full, "utf8");
-  const clean = content
+  const fixture = rel === "test/config.test.ts"
+    ? content.replace(/C:\\\\Users\\\\(?:Test|Alice)\\\\AppData/gi, "") : content;
+  const clean = fixture
     .replace(/C:[\\/]Users[\\/](?:<(?:you|user)>|alice'dev)/gi, "")
     .replace(/C:\\\\Users\\\\alice'dev/gi, "");
   check(!personalPathRe.test(clean), `${rel} contains a hardcoded local user home path`);
-  check(!personalIdentRe.test(clean), `${rel} contains a personal/private workspace identifier`);
+  check(!personalIdentRe.test(clean) && !privateNames.some((name) => clean.toLowerCase().includes(name)), `${rel} contains a personal/private workspace identifier`);
 }
 
 if (errors.length > 0) {

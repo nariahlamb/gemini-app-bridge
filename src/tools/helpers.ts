@@ -1,3 +1,4 @@
+import type { GeminiDriver } from "../drivers/types.js";
 import type { SessionSnapshot } from "../types.js";
 
 export interface McpTextBlock {
@@ -52,4 +53,36 @@ export function isGatedStatus(session: SessionSnapshot): boolean {
     session.status === "needs_human_verification" ||
     session.status === "disconnected"
   );
+}
+
+export function formatPublicSessionSnapshot(
+  session: SessionSnapshot,
+  driver: GeminiDriver,
+  opts?: { ensureOpen?: boolean },
+): SessionSnapshot {
+  if (
+    !opts?.ensureOpen &&
+    driver.connectionMode === "extension" &&
+    Boolean(driver.getDiagnostics().extensionConnected) &&
+    session.status === "disconnected"
+  ) {
+    return {
+      status: "ready",
+      url: driver.config.appUrl,
+      conversationId: null,
+      title: null,
+      currentModel: "Neon",
+      connectionMode: "extension",
+      isolatedTabOpen: false,
+      transport: "zero_tab_fast_rpc",
+    };
+  }
+  if (driver.connectionMode === "extension" && session.status !== "disconnected") {
+    return {
+      ...session,
+      isolatedTabOpen: true,
+      transport: "dom",
+    };
+  }
+  return session;
 }

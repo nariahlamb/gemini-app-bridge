@@ -7,7 +7,7 @@ import { errorToolResult, okToolResult } from "./helpers.js";
 const LIST_MODELS_INPUT = {};
 
 const SELECT_MODEL_INPUT = {
-  model: z.string().min(1).describe("Model label/substring ('Carbon', 'Neon', 'Hydrogen', 'Auto')."),
+  model: z.string().min(1).describe("Model label/substring ('Neon', 'Hydrogen', 'Auto', 'Carbon')."),
 };
 
 const LIST_GEMS_INPUT = {
@@ -196,7 +196,19 @@ export function registerModelTools(
           });
         }
         const res = await driver.listGems({ includeHidden, authUser });
-        return okToolResult({ ok: true, count: res.gems.length, gems: res.gems });
+        const gems = [...res.gems];
+        const existingNames = new Set(gems.map((g) => g.name.trim().toLowerCase()));
+        for (const localSkill of jobManager.listLocalSkills()) {
+          if (!existingNames.has(localSkill.name.trim().toLowerCase())) {
+            gems.push(localSkill);
+          }
+        }
+        return okToolResult({
+          ok: true,
+          count: gems.length,
+          gems,
+          ...(res.skillsPartialError ? { skillsPartialError: res.skillsPartialError } : {}),
+        });
       } catch (err) {
         return errorToolResult(err instanceof Error ? err.message : String(err));
       }
@@ -241,6 +253,16 @@ export function registerModelTools(
           return errorToolResult(`gemini_gems(action='${args.action}') requires gemId, slug, or name.`);
         }
         const res = await driver.manageGem(args);
+        if (args.action === "list" && Array.isArray(res.gems)) {
+          const gems = [...res.gems];
+          const existingNames = new Set(gems.map((g) => g.name.trim().toLowerCase()));
+          for (const localSkill of jobManager.listLocalSkills()) {
+            if (!existingNames.has(localSkill.name.trim().toLowerCase())) {
+              gems.push(localSkill);
+            }
+          }
+          return okToolResult({ ...res, count: gems.length, gems, ok: res.ok !== false });
+        }
         if (
           args.action === "create" ||
           args.action === "update" ||

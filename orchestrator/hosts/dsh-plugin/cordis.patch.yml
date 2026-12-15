@@ -1,0 +1,3 @@
+- insert:
+    - id: gmo-hook
+      name: dsh-gemini-orchestrator

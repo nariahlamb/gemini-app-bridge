@@ -19,7 +19,12 @@ export interface CleanupRecord {
   exhausted?: boolean;
 }
 
-export type CleanupTarget = Pick<CleanupRecord, "conversationId" | "authUser" | "reason" | "ownerType" | "ownerId">;
+export type CleanupTarget = Pick<
+  CleanupRecord,
+  "conversationId" | "authUser" | "reason" | "ownerType" | "ownerId"
+> & {
+  nextAttemptAt?: number;
+};
 
 export function normalizeConversationId(raw: string): string | null {
   const id = raw.trim().replace(/^c_/, "");
@@ -88,21 +93,37 @@ export class CleanupQueue {
     const key = `${target.authUser ?? ""}:${conversationId}`;
     return this.serialize(async () => {
       const records = await this.load();
+      const now = Date.now();
+      const targetNextAttemptAt = target.nextAttemptAt ?? now;
       const existing = records.find((record) => record.key === key);
       if (existing) {
         if (existing.exhausted) {
-          const now = Date.now();
           existing.attempts = 0;
           existing.exhausted = false;
-          existing.nextAttemptAt = now;
+          existing.nextAttemptAt = targetNextAttemptAt;
           existing.lastError = undefined;
           existing.reason = target.reason;
+          if (target.ownerId !== undefined) existing.ownerId = target.ownerId;
+          await this.save(records);
+        } else if (
+          existing.reason === "inflight_crash_guard" ||
+          targetNextAttemptAt < existing.nextAttemptAt
+        ) {
+          existing.nextAttemptAt = targetNextAttemptAt;
+          existing.reason = target.reason;
+          if (target.ownerId !== undefined) existing.ownerId = target.ownerId;
           await this.save(records);
         }
         return existing;
       }
-      const now = Date.now();
-      const record = { ...target, conversationId, key, createdAt: now, attempts: 0, nextAttemptAt: now };
+      const record: CleanupRecord = {
+        ...target,
+        conversationId,
+        key,
+        createdAt: now,
+        attempts: 0,
+        nextAttemptAt: targetNextAttemptAt,
+      };
       await this.save([...records, record]);
       return record;
     });

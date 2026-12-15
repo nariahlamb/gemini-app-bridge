@@ -27,7 +27,9 @@ from typing import Any
 IS_WINDOWS = sys.platform == "win32"
 IS_MACOS = sys.platform == "darwin"
 
-PORT = int(os.environ.get("GEMINI_EXTENSION_PORT", "17321"))
+POOL_HOME = Path.home() / ".gemini" / "orchestrator"
+POOL_MODE = (POOL_HOME / "profiles.json").is_file()
+PORT = 17331 if POOL_MODE else int(os.environ.get("GEMINI_EXTENSION_PORT", "17321"))
 HOST = "127.0.0.1"
 REG_RUN_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 REG_VALUE_NAME = "GeminiAppMcpDaemon"
@@ -83,7 +85,7 @@ REPO_DIR = _resolve_repo_dir()
 DIST_INDEX = REPO_DIR / "dist" / "index.js"
 EXT_DIR = REPO_DIR / "extension"
 EXT_LOCAL_CFG = EXT_DIR / "local-config.json"
-BRIDGE_CFG = APP_DATA_DIR / "bridge.json"
+BRIDGE_CFG = POOL_HOME / "bridge-pro-1" / "bridge.json" if POOL_MODE else APP_DATA_DIR / "bridge.json"
 GEMS_CATALOG = PLUGIN_DIR / "gems" / "agy-gems.json"
 GEMS_LOCK_FILE = APP_DATA_DIR / "agy-gems-lock.json"
 PYTHONW_EXE = Path(sys.executable).with_name("pythonw.exe") if IS_WINDOWS else Path(sys.executable)
@@ -1019,9 +1021,31 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def pool_status() -> int:
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open("http://127.0.0.1:17421/api/state", timeout=3) as response:
+            state = json.load(response)
+        profiles = [{"id": p["id"], "status": p["status"]} for p in state["profiles"]]
+        ok = any(p["status"] == "online" for p in profiles)
+        print(json.dumps({"ok": ok, "mode": "chrome-pool", "paused": state.get("paused"), "profiles": profiles}))
+        return 0 if ok else 1
+    except (OSError, ValueError, KeyError, TypeError):
+        print(json.dumps({"ok": False, "error": "Chrome pool unavailable. Check gemini_orchestrator."}))
+        return 1
+
+
 def main() -> int:
     ensure_utf8_stdio()
     args = build_parser().parse_args()
+    if POOL_MODE:
+        if args.command in {"status", "health", "ensure-daemon"}:
+            return pool_status()
+        if args.command in {"stop-daemon", "reload", "onboard", "switch-account"} or (
+            args.command == "autostart" and args.mode == "on"
+        ):
+            print(json.dumps({"ok": False, "error": "Chrome pool active. Manage individual profiles via gemini_orchestrator."}))
+            return 2
     handlers = {
         "ensure-daemon": cmd_ensure_daemon,
         "stop-daemon": cmd_stop_daemon,

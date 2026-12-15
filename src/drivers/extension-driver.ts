@@ -15,6 +15,8 @@ import type {
   RawDomResponseExtraction,
   SessionSnapshot,
   StreamProbe,
+  TokenRefreshResult,
+  TokenStatusSnapshot,
   UsageSnapshot,
 } from "../types.js";
 import type {
@@ -264,7 +266,7 @@ export class ExtensionDriver implements GeminiDriver {
         const fastList = await this.bridge.callRpc<ConversationSummary[]>(
           "fast_list_conversations",
           { limit: opts.limit, query: opts.query, authUser: this.config.authUser },
-          16_000,
+          28_000,
         );
         if (Array.isArray(fastList)) {
           return { conversations: fastList };
@@ -320,7 +322,7 @@ export class ExtensionDriver implements GeminiDriver {
         const fastRes = await this.bridge.callRpc<{
           currentModel?: string | null;
           models?: ModelOption[];
-        }>("fast_list_models", { authUser: this.config.authUser }, 16_000);
+        }>("fast_list_models", { authUser: this.config.authUser }, 28_000);
         if (Array.isArray(fastRes?.models) && fastRes.models.length > 0) {
           return {
             currentModel: fastRes.currentModel ?? null,
@@ -564,7 +566,43 @@ export class ExtensionDriver implements GeminiDriver {
         authUser: opts?.authUser ?? this.config.authUser,
         forceRefresh: Boolean(opts?.forceRefresh),
       },
-      16_000,
+      28_000,
+    );
+  }
+
+  async getTokenStatus(opts?: { authUser?: string }): Promise<TokenStatusSnapshot> {
+    if (!this.bridge.isClientConnected()) {
+      throw new Error(
+        `Chrome extension is not connected to ws://127.0.0.1:${this.bridge.port}/gemini-mcp.`,
+      );
+    }
+    return this.bridge.callRpc<TokenStatusSnapshot>(
+      "get_token_status",
+      {
+        authUser: opts?.authUser ?? this.config.authUser,
+      },
+      8_000,
+    );
+  }
+
+  async refreshTokens(opts?: {
+    authUser?: string;
+    allowTabRefresh?: boolean;
+    verifyUsage?: boolean;
+  }): Promise<TokenRefreshResult> {
+    if (!this.bridge.isClientConnected()) {
+      throw new Error(
+        `Chrome extension is not connected to ws://127.0.0.1:${this.bridge.port}/gemini-mcp.`,
+      );
+    }
+    return this.bridge.callRpc<TokenRefreshResult>(
+      "refresh_tokens",
+      {
+        authUser: opts?.authUser ?? this.config.authUser,
+        allowTabRefresh: opts?.allowTabRefresh !== false,
+        verifyUsage: Boolean(opts?.verifyUsage),
+      },
+      28_000,
     );
   }
 
@@ -583,7 +621,7 @@ export class ExtensionDriver implements GeminiDriver {
         includeHidden: Boolean(opts?.includeHidden),
         authUser: opts?.authUser ?? this.config.authUser,
       },
-      16_000,
+      28_000,
     );
   }
 
@@ -602,7 +640,7 @@ export class ExtensionDriver implements GeminiDriver {
         ...opts,
         authUser: opts.authUser ?? this.config.authUser,
       },
-      35_000,
+      40_000,
     );
   }
 
@@ -620,8 +658,7 @@ export class ExtensionDriver implements GeminiDriver {
       throw new Error("FAST_PATH_SKIP: Extension < 2.6.0 does not support zero-tab feature modes.");
     }
     const isCarbon =
-      (!opts.model && feature !== "create_image") ||
-      (typeof opts.model === "string" && /carbon|argon|^auto$|^gemini-auto$/i.test(opts.model.trim()));
+      typeof opts.model === "string" && /carbon|argon/i.test(opts.model.trim());
     const timeoutMs =
       opts.timeoutMs ??
       (feature === "deep_research"
@@ -707,7 +744,7 @@ export class ExtensionDriver implements GeminiDriver {
         includeThoughts: opts.includeThoughts,
         authUser: opts.authUser ?? this.config.authUser,
       },
-      20_000,
+      28_000,
     );
   }
 
@@ -723,7 +760,7 @@ export class ExtensionDriver implements GeminiDriver {
     return this.bridge.callRpc<{ notebooks: GeminiNotebookSummary[] }>(
       "fast_list_notebooks",
       { authUser: opts?.authUser ?? this.config.authUser },
-      15_000,
+      28_000,
     );
   }
 
@@ -748,7 +785,7 @@ export class ExtensionDriver implements GeminiDriver {
     return this.bridge.callRpc(
       rpcMethod,
       { ...opts, authUser: opts.authUser ?? this.config.authUser },
-      15_000,
+      28_000,
     );
   }
 

@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Orchestrator 管理面板</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-badge" aria-hidden="true">ORCH</div>
+        <div>
+          <h1>Orchestrator 管理面板</h1>
+          <p class="subtitle">纯静态零依赖控制台 · Profiles / Tasks / Metrics / Stickiness / Faults</p>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <label class="field">
+          <span>API Base</span>
+          <input id="apiBaseInput" type="url" placeholder="http://127.0.0.1:17421" spellcheck="false" />
+        </label>
+        <div class="btn-group">
+          <button id="saveApiBtn" class="btn btn-secondary" type="button">保存配置</button>
+          <button id="poolToggle" class="btn btn-ghost" type="button" disabled>暂停派单</button>
+          <button id="refreshBtn" class="btn btn-primary" type="button">刷新状态</button>
+          <label class="btn btn-secondary file-btn">
+            导入 JSON
+            <input id="jsonFileInput" type="file" accept=".json,application/json" hidden />
+          </label>
+          <button id="pasteJsonBtn" class="btn btn-secondary" type="button">粘贴 JSON</button>
+          <button id="loadDemoBtn" class="btn btn-ghost" type="button">重置示例</button>
+        </div>
+      </div>
+    </header>
+
+    <section class="status-strip" aria-label="运行状态提示">
+      <div class="status-meta">
+        <span id="dataSourcePill" class="pill pill-info">数据源: 正在连接</span>
+        <span id="lastUpdatedText" class="muted">最后更新: -</span>
+      </div>
+      <div id="feedbackBanner" class="feedback" role="status" aria-live="polite"></div>
+    </section>
+
+    <section class="kpi-grid" aria-label="核心指标 Metrics">
+      <article class="kpi-card">
+        <span class="kpi-label">Profiles 在线 / 总数</span>
+        <strong id="kpiProfiles" class="kpi-value">0 / 0</strong>
+        <span id="kpiProfilesSub" class="kpi-sub">-</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">任务运行中 / 排队</span>
+        <strong id="kpiTasksActive" class="kpi-value">0 / 0</strong>
+        <span id="kpiTasksTotal" class="kpi-sub">-</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">吞吐与成功率</span>
+        <strong id="kpiSuccessRate" class="kpi-value">-</strong>
+        <span id="kpiLatency" class="kpi-sub">-</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">粘性会话 / 活跃故障</span>
+        <strong id="kpiStickinessFaults" class="kpi-value">0 / 0</strong>
+        <span id="kpiFaultSummary" class="kpi-sub">-</span>
+      </article>
+    </section>
+
+    <section class="filter-bar" aria-label="全局过滤">
+      <label class="field field-grow">
+        <span>关键字搜索</span>
+        <input id="searchInput" type="search" placeholder="按任务 ID、名称、Profile、会话 Key、错误信息过滤..." />
+      </label>
+      <label class="field">
+        <span>任务状态</span>
+        <select id="taskStatusFilter">
+          <option value="all">全部状态</option>
+          <option value="running">running</option>
+          <option value="queued">queued</option>
+          <option value="succeeded">succeeded</option>
+          <option value="failed">failed</option>
+          <option value="cancelled">cancelled</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>Profile 过滤</span>
+        <select id="profileFilter">
+          <option value="all">全部 Profiles</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>故障等级</span>
+        <select id="faultSeverityFilter">
+          <option value="all">全部等级</option>
+          <option value="critical">critical</option>
+          <option value="warning">warning</option>
+          <option value="degraded">degraded</option>
+        </select>
+      </label>
+      <button id="clearFiltersBtn" class="btn btn-ghost" type="button">清空过滤</button>
+    </section>
+
+    <main class="main-grid">
+      <section class="panel panel-wide" aria-labelledby="tasksHeading">
+        <div class="panel-header">
+          <div>
+            <h2 id="tasksHeading">任务队列 (Tasks)</h2>
+            <p class="panel-sub" id="tasksCountText">0 项</p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>任务 ID / 名称</th>
+                <th>状态</th>
+                <th>Profile</th>
+                <th>粘性 Key</th>
+                <th>耗时 / 重试</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="tasksTableBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="profilesHeading">
+        <div class="panel-header">
+          <div>
+            <h2 id="profilesHeading">节点配置 (Profiles)</h2>
+            <p class="panel-sub" id="profilesCountText">0 项</p>
+          </div>
+        </div>
+        <div id="profilesList" class="card-list"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="metricsHeading">
+        <div class="panel-header">
+          <div>
+            <h2 id="metricsHeading">性能指标 (Metrics)</h2>
+            <p class="panel-sub">实时聚合统计</p>
+          </div>
+        </div>
+        <div id="metricsGrid" class="metrics-list"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="stickinessHeading">
+        <div class="panel-header">
+          <div>
+            <h2 id="stickinessHeading">路由粘性 (Stickiness)</h2>
+            <p class="panel-sub" id="stickinessCountText">0 条绑定</p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Sticky Key</th>
+                <th>目标 Profile</th>
+                <th>命中 / TTL</th>
+                <th>状态</th>
+              </tr>
+            </thead>
+            <tbody id="stickinessTableBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="faultsHeading">
+        <div class="panel-header">
+          <div>
+            <h2 id="faultsHeading">故障与熔断 (Faults)</h2>
+            <p class="panel-sub" id="faultsCountText">0 项</p>
+          </div>
+        </div>
+        <div id="faultsList" class="card-list"></div>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="pasteDialog" class="modal">
+    <form method="dialog" class="modal-card" id="pasteForm">
+      <div class="modal-header">
+        <h3>粘贴 JSON 状态快照</h3>
+        <button id="closePasteBtn" class="btn btn-ghost" type="button">关闭</button>
+      </div>
+      <p class="muted">支持直接粘贴完整的 orchestrator 状态 JSON（含 profiles、tasks、metrics、stickiness、faults）。</p>
+      <textarea id="pasteJsonTextarea" rows="12" spellcheck="false" placeholder='{"profiles": [...], "tasks": [...]}'></textarea>
+      <div class="modal-actions">
+        <button id="applyPasteBtn" class="btn btn-primary" type="button">导入并渲染</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="./app.js"></script>
+</body>
+</html>

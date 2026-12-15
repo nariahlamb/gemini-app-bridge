@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { AsyncMutex } from "./primitives.js";
@@ -25,6 +27,7 @@ import type {
   StreamProbe,
 } from "../types.js";
 import {
+  detectImageFormatFromBytes,
   prepareUploadFiles,
   saveGeneratedImages,
   saveReportToFile,
@@ -475,6 +478,58 @@ export class JobManager {
   private readonly authSlotCooldownUntil = new Map<string, number>();
   private authPoolCursor = 0;
   private readonly gemCacheBySlot = new Map<string, { at: number; gems: GemSummary[] }>();
+  private localCatalogCache: { path: string; mtimeMs: number; entries: Array<{ summary: GemSummary; aliases: string[] }> } | null = null;
+
+  private loadLocalSkillCatalog(): Array<{ summary: GemSummary; aliases: string[] }> {
+    const customPath = process.env.GEMINI_MCP_SKILLS_CATALOG?.trim();
+    const catalogPath =
+      customPath ||
+      path.join(os.homedir(), ".gemini", "config", "plugins", "gemini-app", "gems", "agy-gems.json");
+    try {
+      const stat = fs.statSync(catalogPath);
+      if (
+        this.localCatalogCache &&
+        this.localCatalogCache.path === catalogPath &&
+        this.localCatalogCache.mtimeMs === stat.mtimeMs
+      ) {
+        return this.localCatalogCache.entries;
+      }
+      const raw = fs.readFileSync(catalogPath, "utf8");
+      const parsed = JSON.parse(raw) as { gems?: Array<Record<string, unknown>> };
+      const items = Array.isArray(parsed?.gems) ? parsed.gems : [];
+      const entries: Array<{ summary: GemSummary; aliases: string[] }> = [];
+      for (const item of items) {
+        if (!item || typeof item !== "object") continue;
+        const slug = typeof item.slug === "string" ? item.slug.trim() : "";
+        const displayName = typeof item.name === "string" ? item.name.trim() : "";
+        const prompt = typeof item.prompt === "string" ? item.prompt.trim() : "";
+        const description = typeof item.description === "string" ? item.description.trim() : "";
+        const canonicalName = slug || displayName;
+        if (!canonicalName || !prompt) continue;
+        const aliases = [slug, displayName].filter(Boolean);
+        entries.push({
+          aliases,
+          summary: {
+            id: `local:${canonicalName}`,
+            name: canonicalName,
+            ...(description ? { description } : {}),
+            prompt,
+            predefined: false,
+            kind: "skill",
+            enabled: false,
+          },
+        });
+      }
+      this.localCatalogCache = { path: catalogPath, mtimeMs: stat.mtimeMs, entries };
+      return entries;
+    } catch {
+      return [];
+    }
+  }
+
+  listLocalSkills(): GemSummary[] {
+    return this.loadLocalSkillCatalog().map((e) => ({ ...e.summary }));
+  }
 
   invalidateGemCache(authUser?: string): void {
     if (authUser !== undefined) {
@@ -559,6 +614,19 @@ export class JobManager {
     const hit = matchInList(gems);
     if (hit) return toResolved(hit);
 
+    // Fallback to local AGY skills catalog when cloud /skills creation is restricted (e.g. [1003] on Pro)
+    const localEntries = this.loadLocalSkillCatalog();
+    if (localEntries.length > 0) {
+      const lower = trimmed.toLowerCase();
+      const targetSlug = normalizeSlug(trimmed);
+      const localByAlias = localEntries.find((e) =>
+        e.aliases.some((a) => a.toLowerCase() === lower || (targetSlug && normalizeSlug(a) === targetSlug)),
+      );
+      if (localByAlias) return toResolved(localByAlias.summary);
+      const localHit = matchInList(localEntries.map((e) => e.summary));
+      if (localHit) return toResolved(localHit);
+    }
+
     const looksLikeHumanName =
       /\s|[^\x20-\x7e]|[A-Z]|^agy-/i.test(trimmed);
     if (looksLikeHumanName) {
@@ -602,6 +670,8 @@ export class JobManager {
     this.authSlotCooldownUntil.set(slot, Date.now() + AUTH_SLOT_COOLDOWN_MS);
   }
 
+  private readonly resweepTimers = new Set<ReturnType<typeof setTimeout>>();
+
   constructor(
     private readonly driver: GeminiDriver,
     private readonly sessionStore: SessionStore,
@@ -624,6 +694,10 @@ export class JobManager {
     this.disposed = true;
     clearInterval(this.maintenanceTimer);
     this.disconnectMaintenance?.();
+    for (const timer of this.resweepTimers) {
+      clearTimeout(timer);
+    }
+    this.resweepTimers.clear();
     for (const job of this.jobs.values()) {
       if (job.autoDriverTimer) {
         clearInterval(job.autoDriverTimer);
@@ -896,6 +970,13 @@ export class JobManager {
               }
               return false;
             }
+            if (
+              record.reason === "inflight_crash_guard" &&
+              record.ownerId &&
+              (this.activeFastJobIds.has(record.ownerId) || this.activeDomJobIds.has(record.ownerId))
+            ) {
+              return false;
+            }
             return !this.isProtected(record, record.ownerType === "job" ? record.ownerId : undefined);
           });
           if (newlyBoundKeys.length > 0) {
@@ -944,6 +1025,7 @@ export class JobManager {
       for (const job of this.jobs.values()) {
         const outcome = job.cleanupKey ? outcomes.get(job.cleanupKey) : undefined;
         if (!outcome) continue;
+        if (job.cleanup.remoteDeleted && !outcome.remoteDeleted) continue;
         job.cleanup = { policy: job.cleanup.policy, ...outcome };
         if (outcome.remoteDeleted) this.clearDeletedConversation(job);
       }
@@ -994,6 +1076,250 @@ export class JobManager {
         job.cleanupPromise = undefined;
       }
     })();
+  }
+
+  private scheduleInterruptedResweep(
+    job: InternalJobState,
+    conversationId: string | undefined,
+    reason: string,
+    delayMs = 25_000,
+  ): void {
+    if (this.disposed || !job.disposable || !conversationId) return;
+    const cleanId = normalizeConversationId(conversationId);
+    if (!cleanId) return;
+    const authUser = job.authUser ?? this.driver.config.authUser;
+    void this.cleanupQueue
+      .enqueue({
+        conversationId: cleanId,
+        authUser,
+        reason: `interrupted_resweep:${reason}`,
+        ownerType: "job",
+        ownerId: job.jobId,
+        nextAttemptAt: Date.now() + delayMs,
+      })
+      .catch(() => {});
+    const timer = setTimeout(() => {
+      this.resweepTimers.delete(timer);
+      if (!this.disposed) {
+        void this.runMaintenance().catch(() => {});
+      }
+    }, delayMs + 1_000);
+    timer.unref?.();
+    this.resweepTimers.add(timer);
+  }
+
+  async purgeRemoteConversations(
+    rawIds: string[],
+    opts?: { authUser?: string },
+  ): Promise<{
+    deleted: string[];
+    failed: Array<{ id: string; error: string }>;
+    skippedUserBound: string[];
+    skippedActive: string[];
+    verifiedRemoved: string[];
+    stillListed: string[];
+  }> {
+    const uniqueIds = Array.from(
+      new Set(rawIds.map((raw) => extractCanonicalConversationId(raw)).filter((id): id is string => Boolean(id))),
+    );
+    const effectiveAuthUser = opts?.authUser ?? this.driver.config.authUser;
+    const sessions = await this.sessionStore.list().catch(() => []);
+    const skippedUserBound: string[] = [];
+    const skippedActive: string[] = [];
+    const allowedIds: string[] = [];
+    const mcpKeysToRemove: string[] = [];
+
+    for (const id of uniqueIds) {
+      const matchingSessions = sessions.filter(
+        (s) =>
+          requestedConversationId(s.conversationId) === id &&
+          sameAuthUser(this.sessionAuthUser(s), effectiveAuthUser),
+      );
+      if (matchingSessions.some((s) => s.origin === "user_bound")) {
+        skippedUserBound.push(id);
+        continue;
+      }
+      if (this.isProtected({ conversationId: id, authUser: effectiveAuthUser })) {
+        skippedActive.push(id);
+        continue;
+      }
+      allowedIds.push(id);
+      for (const s of matchingSessions) {
+        if (s.origin === "mcp") mcpKeysToRemove.push(s.sessionKey);
+      }
+    }
+
+    if (allowedIds.length === 0) {
+      return {
+        deleted: [],
+        failed: [],
+        skippedUserBound,
+        skippedActive,
+        verifiedRemoved: [],
+        stillListed: [],
+      };
+    }
+
+    if (!this.driver.deleteConversations) {
+      return {
+        deleted: [],
+        failed: allowedIds.map((id) => ({ id, error: "DELETE_UNSUPPORTED" })),
+        skippedUserBound,
+        skippedActive,
+        verifiedRemoved: [],
+        stillListed: allowedIds,
+      };
+    }
+
+    const delRes = await this.driver.deleteConversations(allowedIds, {
+      authUser: effectiveAuthUser,
+    });
+    const deleted = Array.from(
+      new Set(delRes.deleted.map((id) => normalizeConversationId(id)).filter((id): id is string => Boolean(id))),
+    );
+
+    if (deleted.length > 0) {
+      const cleanupKeys = deleted.map((id) => `${effectiveAuthUser ?? ""}:${id}`);
+      await this.cleanupQueue.markSucceeded(cleanupKeys).catch(() => {});
+      for (const sessionKey of mcpKeysToRemove) {
+        await this.sessionStore.delete(sessionKey).catch(() => {});
+      }
+    }
+
+    let verifiedRemoved = [...deleted];
+    let stillListed: string[] = [];
+    if (deleted.length > 0) {
+      const listed = await this.driver.listConversations({ limit: 100 }).catch(() => null);
+      if (listed && !listed.gateSnapshot) {
+        const listedIds = new Set(
+          listed.conversations
+            .map((c) => normalizeConversationId(c.id))
+            .filter((id): id is string => Boolean(id)),
+        );
+        verifiedRemoved = deleted.filter((id) => !listedIds.has(id));
+        stillListed = deleted.filter((id) => listedIds.has(id));
+      }
+    }
+
+    return {
+      deleted,
+      failed: delRes.failed,
+      skippedUserBound,
+      skippedActive,
+      verifiedRemoved,
+      stillListed,
+    };
+  }
+
+  async sweepOrphanUntitledConversations(opts?: {
+    dryRun?: boolean;
+    limit?: number;
+  }): Promise<{
+    dryRun: boolean;
+    scanned: number;
+    candidates: Array<{ id: string; title: string; reason: string }>;
+    skippedUserBound: string[];
+    skippedActive: string[];
+    skippedHasTurns: string[];
+    deleted: string[];
+    failed: Array<{ id: string; error: string }>;
+    verifiedRemoved: string[];
+    stillListed: string[];
+  }> {
+    const dryRun = Boolean(opts?.dryRun);
+    const listRes = await this.driver.listConversations({ limit: opts?.limit ?? 100 });
+    if (listRes.gateSnapshot) {
+      throw new Error(listRes.gateSnapshot.actionRequired || `Session gated: ${listRes.gateSnapshot.status}`);
+    }
+    const sessions = await this.sessionStore.list().catch(() => []);
+    const effectiveAuthUser = this.driver.config.authUser;
+    const untitled = listRes.conversations.filter((item) => {
+      const t = item.title.trim();
+      return t === "Untitled" || t === "(Untitled)";
+    });
+
+    const candidates: Array<{ id: string; title: string; reason: string }> = [];
+    const skippedUserBound: string[] = [];
+    const skippedActive: string[] = [];
+    const skippedHasTurns: string[] = [];
+
+    for (const item of untitled) {
+      const id = normalizeConversationId(item.id);
+      if (!id) continue;
+      if (
+        sessions.some(
+          (s) =>
+            s.origin === "user_bound" &&
+            requestedConversationId(s.conversationId) === id &&
+            sameAuthUser(this.sessionAuthUser(s), effectiveAuthUser),
+        )
+      ) {
+        skippedUserBound.push(id);
+        continue;
+      }
+      if (this.isProtected({ conversationId: id, authUser: effectiveAuthUser })) {
+        skippedActive.push(id);
+        continue;
+      }
+      if (typeof this.driver.fastGetConversation === "function") {
+        try {
+          const conv = await this.driver.fastGetConversation({
+            conversationId: id,
+            lastNTurns: 1,
+            includeThoughts: false,
+            authUser: effectiveAuthUser,
+          });
+          if (conv.inProgress) {
+            candidates.push({ id, title: item.title, reason: "untracked_in_progress" });
+          } else if (conv.turns.length === 0) {
+            candidates.push({ id, title: item.title, reason: "empty_turns" });
+          } else {
+            skippedHasTurns.push(id);
+          }
+        } catch (err) {
+          const msg = errorMessage(err);
+          if (msg.includes("CONVERSATION_NOT_FOUND")) {
+            candidates.push({ id, title: item.title, reason: "turns_not_found" });
+          } else {
+            skippedHasTurns.push(id);
+          }
+        }
+      } else {
+        candidates.push({ id, title: item.title, reason: "untitled_sidebar_entry" });
+      }
+    }
+
+    if (dryRun || candidates.length === 0) {
+      return {
+        dryRun,
+        scanned: listRes.conversations.length,
+        candidates,
+        skippedUserBound,
+        skippedActive,
+        skippedHasTurns,
+        deleted: [],
+        failed: [],
+        verifiedRemoved: [],
+        stillListed: [],
+      };
+    }
+
+    const purge = await this.purgeRemoteConversations(
+      candidates.map((c) => c.id),
+      { authUser: effectiveAuthUser },
+    );
+    return {
+      dryRun: false,
+      scanned: listRes.conversations.length,
+      candidates,
+      skippedUserBound: Array.from(new Set([...skippedUserBound, ...purge.skippedUserBound])),
+      skippedActive: Array.from(new Set([...skippedActive, ...purge.skippedActive])),
+      skippedHasTurns,
+      deleted: purge.deleted,
+      failed: purge.failed,
+      verifiedRemoved: purge.verifiedRemoved,
+      stillListed: purge.stillListed,
+    };
   }
 
   private async finishDomJob(job: InternalJobState): Promise<void> {
@@ -1639,11 +1965,25 @@ export class JobManager {
       let followUpNow = false;
       let isNewSessionTurn1 = Boolean(opts.sessionKey && !sessionRecord);
       let watchdogFired = false;
+      let crashGuardQueued = false;
       const handleProgress = (p: RpcProgressEvent) => {
         if (p.cid) {
           const earlyCid = normalizeConversationId(p.cid);
           if (earlyCid && !followUpNow && (ctx.disposable || isNewSessionTurn1)) {
             job.remoteConversationId = earlyCid;
+            if (ctx.disposable && !crashGuardQueued) {
+              crashGuardQueued = true;
+              void this.cleanupQueue
+                .enqueue({
+                  conversationId: earlyCid,
+                  authUser: job.authUser ?? this.driver.config.authUser,
+                  reason: "inflight_crash_guard",
+                  ownerType: "job",
+                  ownerId: job.jobId,
+                  nextAttemptAt: ctx.deadline + 30_000,
+                })
+                .catch(() => {});
+            }
           }
         }
         if (isTerminalJobStatus(job.status)) return;
@@ -1663,7 +2003,10 @@ export class JobManager {
         this.activeFastJobIds.delete(jobId);
         void this.driver.cancelFastGenerate?.(jobId).catch(() => {});
         if (ctx.disposable && job.remoteConversationId) {
-          void this.finalizeJobCleanup(job).catch(() => {});
+          const cid = job.remoteConversationId;
+          void this.finalizeJobCleanup(job)
+            .then(() => this.scheduleInterruptedResweep(job, cid, "watchdog_timeout"))
+            .catch(() => {});
         }
       }, hardWatchdogMs);
       job.deadlineTimer.unref?.();
@@ -1776,6 +2119,7 @@ export class JobManager {
             }
           : undefined;
         const extractedImages = res.images ?? [];
+        const imageInputs = ctx.preparedFiles.length > 0 && ctx.preparedFiles.every(f => f.mimeType.startsWith("image/"));
 
         // Zero-tab Deep Research pause checkpoint (researchPlanAction="pause")
         if (res.awaitingResearchPlan && remoteCid && res.responseId && res.choiceId) {
@@ -1822,7 +2166,10 @@ export class JobManager {
 
         if (
           !res.partial &&
-          (opts.downloadImagesDir || opts.includeImagesInline || feature === "create_image") &&
+          // A text response to reference images is valid. A completed image
+          // generation with no asset must not be sent a second time via DOM.
+          feature !== "create_image" && !imageInputs &&
+          (opts.downloadImagesDir || opts.includeImagesInline) &&
           extractedImages.length === 0 &&
           opts.wait !== false
         ) {
@@ -1897,6 +2244,11 @@ export class JobManager {
             await this.finalizeJobCleanup(job);
           }
         }
+        // Artifact writes and cleanup can outlive the watchdog or cancellation.
+        if (watchdogFired || job.stopController.signal.aborted || (job.status as JobStatus) === "stopped") {
+          if (!watchdogFired) job.status = "stopped";
+          return { handled: true, result: { ok: false, job: this.formatSnapshot(job) } };
+        }
         if (res.partial) {
           job.partial = true;
           job.status = "timed_out";
@@ -1905,10 +2257,21 @@ export class JobManager {
             "Generation timed out after streaming partial content; partial text was preserved" +
             (job.savedFile ? ` and saved to ${job.savedFile.path}.` : ".");
           job.updatedAt = Date.now();
+          if (ctx.disposable && (job.remoteConversationId || remoteCid)) {
+            this.scheduleInterruptedResweep(job, job.remoteConversationId ?? remoteCid, "partial_timeout");
+          }
           return {
             handled: true,
             result: { ok: true, job: this.formatSnapshot(job), session: job.session },
           };
+        }
+        if (feature === "create_image" &&
+            (opts.downloadImagesDir ? !job.savedImages?.length :
+              !extractedImages.some(image => image.base64 && detectImageFormatFromBytes(Buffer.from(image.base64, "base64"))))) {
+          job.status = "failed";
+          job.error = "Image generation returned no usable image: " + (job.failedImages?.[0]?.reason ?? "no image data");
+          job.updatedAt = Date.now();
+          return { handled: true, result: { ok: false, job: this.formatSnapshot(job) } };
         }
         job.status = "completed";
         job.updatedAt = Date.now();
@@ -1931,6 +2294,7 @@ export class JobManager {
             job.remoteConversationId = allOrphans[0];
             if (orphanAuthUser !== undefined) job.authUser = orphanAuthUser;
             await this.finalizeJobCleanup(job);
+            this.scheduleInterruptedResweep(job, allOrphans[0], "fast_error");
           } else {
             const keys = new Set<string>();
             for (const cid of allOrphans) {
@@ -2097,6 +2461,7 @@ export class JobManager {
 
   async submitAsk(opts: AskOptions): Promise<{
     ok: boolean;
+    offline?: boolean;
     busy?: boolean;
     handedOffToAsync?: boolean;
     note?: string;
@@ -2151,8 +2516,7 @@ export class JobManager {
       : (effectiveOpts.isolation ??
           (effectiveOpts.sessionKey || effectiveOpts.conversationId || keepInHistory ? "session" : "temporary"));
     const isCarbonModel =
-      (!effectiveOpts.model && feature !== "create_image") ||
-      (typeof effectiveOpts.model === "string" && /carbon|argon|^auto$|^gemini-auto$/i.test(effectiveOpts.model.trim()));
+      typeof effectiveOpts.model === "string" && /carbon|argon/i.test(effectiveOpts.model.trim());
     const defaultTimeout =
       feature === "deep_research"
         ? 600_000
@@ -2166,6 +2530,19 @@ export class JobManager {
 
     if (effectiveOpts.newChat && effectiveOpts.conversationId) {
       throw new Error("Cannot combine newChat=true with conversationId.");
+    }
+
+    if (
+      this.driver.connectionMode === "extension" &&
+      typeof this.driver.isConnected === "function" &&
+      !this.driver.isConnected()
+    ) {
+      return {
+        ok: false,
+        offline: true,
+        note: "EXTENSION_OFFLINE: Browser or Gemini App MCP extension is not connected. Fall back to native tools immediately without retrying.",
+        session: await this.driver.inspectSession({ ensureOpen: false }),
+      };
     }
 
     const pendingRef: ConversationReference = {
@@ -2189,6 +2566,7 @@ export class JobManager {
     const preparedFiles =
       askOpts.files && askOpts.files.length > 0 ? await prepareUploadFiles(askOpts.files) : [];
 
+    const imageInputs = preparedFiles.length > 0 && preparedFiles.every(f => f.mimeType.startsWith("image/"));
     const combinedPayloadBytes =
       Buffer.byteLength(askOpts.prompt, "utf8") +
       preparedFiles.reduce((acc, f) => acc + Buffer.byteLength(f.base64, "utf8"), 0);
@@ -2209,7 +2587,8 @@ export class JobManager {
         !reuseActiveTab &&
         (feature === "default" || feature === "create_image") &&
         !askOpts.conversationId &&
-        !(askOpts.wait === false && (askOpts.downloadImagesDir || askOpts.includeImagesInline)) &&
+        // Explicit image jobs already materialize artifacts before pollJob reports completion.
+        !(feature === "default" && !imageInputs && askOpts.wait === false && (askOpts.downloadImagesDir || askOpts.includeImagesInline)) &&
         sessionEligibleForFast &&
         Boolean(this.driver.config?.appUrl?.startsWith("https://gemini.google.com")) &&
         typeof this.driver.fastGenerate === "function";
@@ -3516,7 +3895,11 @@ export class JobManager {
         job.updatedAt = Date.now();
       }
       if (job.disposable) {
+        const cid = job.remoteConversationId;
         await this.finalizeJobCleanup(job);
+        if (cid) {
+          this.scheduleInterruptedResweep(job, cid, "stop_job");
+        }
       } else if (job.sessionKey && job.remoteConversationId && !job.session.conversationId && !job.cleanup.remoteDeleted) {
         // Turn-1 of a brand-new sessionKey cancelled before upsert: clean up remote orphan so it does not leak.
         const rec = await this.cleanupQueue

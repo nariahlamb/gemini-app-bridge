@@ -39,6 +39,45 @@
     return;
   }
 
+  // Installed separately: Chrome may have loaded the document_start driver
+  // from cache before the managed tab's dynamic script injection.
+  if (isManagedAtBoot && !window.__geminiMcpImageRendering && document.addEventListener) {
+    window.__geminiMcpImageRendering = true;
+    let timer = null;
+    const release = () => {
+      if (timer === null) return;
+      window.clearTimeout(timer);
+      timer = null;
+      delete document.hidden;
+      delete document.visibilityState;
+      document.documentElement?.removeAttribute("data-gemini-image-render");
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+    const begin = () => {
+      if (window.name !== MANAGED_WINDOW_NAME || timer !== null || !document.hidden ||
+          Object.hasOwn(document, "hidden") || Object.hasOwn(document, "visibilityState")) return;
+      // Gemini defers the image composer in minimized windows. Limit this
+      // rendering lease to the attachment operation; never activate a tab.
+      Object.defineProperties(document, {
+        hidden: { configurable: true, value: false },
+        visibilityState: { configurable: true, value: "visible" },
+      });
+      document.documentElement?.setAttribute("data-gemini-image-render", "active");
+      timer = window.setTimeout(release, 60000);
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("resize"));
+    };
+    const refresh = () => {
+      if (timer === null) return;
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("resize"));
+    };
+    document.addEventListener("__gemini_mcp_image_begin", begin);
+    document.addEventListener("__gemini_mcp_image_refresh", refresh);
+    document.addEventListener("__gemini_mcp_image_end", release);
+    window.addEventListener("pagehide", release);
+  }
+
   if (window.__geminiMcpPageAwakeVersion === 17) {
     if (window.__geminiMcpInputClickHooked) {
       document.documentElement?.setAttribute("data-gemini-mcp-hook-ready", "1");
@@ -94,7 +133,7 @@
     try {
       // Only assist when the tab is actually hidden (background tab) or actively leased by an MCP DOM action.
       // Never spin rAF/timers merely because the user focused another desktop app while Chrome is visible.
-      if (document.hidden) return true;
+      if (document.hidden || document.documentElement?.hasAttribute?.("data-gemini-image-render")) return true;
       return performance.now() < activeAssistUntilMs &&
         (typeof document.hasFocus !== "function" || !document.hasFocus());
     } catch {
@@ -407,7 +446,10 @@
       mcChainDepth = 0;
       const root = document.documentElement;
       if (!root) return;
-      const mode = root.getAttribute("data-gemini-mcp-upload-mode") || "auto";
+      // The same event reaches document capture and window bubble. Only the
+      // first listener may consume the explicit command from the content script.
+      const mode = root.getAttribute("data-gemini-mcp-upload-mode");
+      if (!mode) return;
       root.removeAttribute("data-gemini-mcp-upload-mode");
       root.removeAttribute("data-gemini-mcp-upload-ok");
       if (mode === "clear") {

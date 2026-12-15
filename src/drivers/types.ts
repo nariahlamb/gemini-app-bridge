@@ -14,6 +14,8 @@ import type {
   SessionSnapshot,
   SourceLink,
   StreamProbe,
+  TokenRefreshResult,
+  TokenStatusSnapshot,
   UsageSnapshot,
 } from "../types.js";
 
@@ -247,6 +249,12 @@ export interface GeminiDriver {
 
   getDiagnostics(): Record<string, unknown>;
   getUsage?(opts?: { authUser?: string; forceRefresh?: boolean }): Promise<UsageSnapshot>;
+  getTokenStatus?(opts?: { authUser?: string }): Promise<TokenStatusSnapshot>;
+  refreshTokens?(opts?: {
+    authUser?: string;
+    allowTabRefresh?: boolean;
+    verifyUsage?: boolean;
+  }): Promise<TokenRefreshResult>;
   listGems?(opts?: { includeHidden?: boolean; authUser?: string }): Promise<{ gems: GemSummary[]; skillsPartialError?: string }>;
   manageGem?(opts: ManageGemParams): Promise<ManageGemResult>;
   listNotebooks?(opts?: { authUser?: string }): Promise<{ notebooks: GeminiNotebookSummary[] }>;

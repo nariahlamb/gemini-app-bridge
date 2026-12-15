@@ -1,0 +1,20 @@
+{
+  "name": "dsh-gemini-orchestrator",
+  "version": "0.1.0",
+  "description": "DSH Cordis plugin for gemini_orchestrator: pre/post/stop hook bridge to 127.0.0.1:17421/internal/hook",
+  "main": "index.mjs",
+  "type": "module",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "exports": {
+    ".": "./index.mjs",
+    "./package.json": "./package.json"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "license": "MIT"
+}

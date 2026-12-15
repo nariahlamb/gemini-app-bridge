@@ -7,6 +7,7 @@ import { SessionStore } from "../src/core/session-store.js";
 import { ExtensionDriver } from "../src/drivers/extension-driver.js";
 import type { DeleteConversationsResult, GeminiDriver } from "../src/drivers/types.js";
 import { createLogger } from "../src/logger.js";
+import { formatPublicSessionSnapshot } from "../src/tools/helpers.js";
 import type { AppConfig, SessionSnapshot, StreamProbe } from "../src/types.js";
 
 const tempDirs: string[] = [];
@@ -653,5 +654,177 @@ describe("zero-residue history cleanup", () => {
     await jm.runMaintenance(true);
     expect(deletedBatches).toEqual([{ ids: ["slot0chat"], authUser: "0" }]);
     expect(await cleanupQueue.list()).toEqual([]);
+  });
+
+  it("normalizes zero-tab extension status to ready without actionRequired and short-circuits offline submitAsk", async () => {
+    const dir = await makeTempDir();
+    const config = makeConfig(dir);
+    let online = true;
+    const ensureReady = vi.fn(async () => {});
+    const fastGenerate = vi.fn(async () => ({
+      text: "should not run when offline",
+      reportedModel: "Carbon",
+      conversationId: null,
+      temporaryActive: true,
+      url: "https://gemini.google.com/app",
+    }));
+    const { driver } = makeMockDriver(config, {
+      isConnected: () => online,
+      getDiagnostics: () => ({ driver: "extension", extensionConnected: online }),
+      inspectSession: async () => ({
+        status: "disconnected",
+        url: "",
+        conversationId: null,
+        title: null,
+        currentModel: null,
+        connectionMode: "extension",
+        actionRequired: "No isolated Gemini tab is available. Call gemini_status with ensureOpen=true.",
+      }),
+      ensureReady,
+      fastGenerate,
+    });
+
+    const onlineRaw = await driver.inspectSession({ ensureOpen: false });
+    const onlinePublic = formatPublicSessionSnapshot(onlineRaw, driver, { ensureOpen: false });
+    expect(onlinePublic.status).toBe("ready");
+    expect(onlinePublic.isolatedTabOpen).toBe(false);
+    expect(onlinePublic.transport).toBe("zero_tab_fast_rpc");
+    expect(onlinePublic.actionRequired).toBeUndefined();
+
+    // Offline must keep status='disconnected' and short-circuit submitAsk immediately without DOM fallback
+    online = false;
+    const offlineRaw = await driver.inspectSession({ ensureOpen: false });
+    const offlinePublic = formatPublicSessionSnapshot(offlineRaw, driver, { ensureOpen: false });
+    expect(offlinePublic.status).toBe("disconnected");
+
+    const jm = new JobManager(driver, new SessionStore(config.sessionsPath), new CleanupQueue(config.cleanupQueuePath));
+    managers.push(jm);
+    const askRes = await jm.submitAsk({ prompt: "hello offline", wait: true });
+    expect(askRes.ok).toBe(false);
+    expect(askRes.offline).toBe(true);
+    expect(askRes.note).toContain("EXTENSION_OFFLINE");
+    expect(fastGenerate).not.toHaveBeenCalled();
+    expect(ensureReady).not.toHaveBeenCalled();
+  });
+
+  it("persists inflight_crash_guard on first progress cid, protects while running, clears on completion, and queues interrupted_resweep on timeout", async () => {
+    const dir = await makeTempDir();
+    const config = makeConfig(dir);
+    const queue = new CleanupQueue(config.cleanupQueuePath);
+
+    let releaseGenerate!: () => void;
+    let firstProgressSeen!: () => void;
+    const progressReady = new Promise<void>((r) => { firstProgressSeen = r; });
+
+    const { driver, deletedBatches } = makeMockDriver(config, {
+      fastGenerate: async (params) => {
+        if (params.prompt === "complete-ok") {
+          params.onProgress?.({ stage: "thinking", cid: "c_inflight_ok" });
+          firstProgressSeen();
+          await new Promise<void>((r) => { releaseGenerate = r; });
+          return {
+            text: "Done",
+            reportedModel: "4 Carbon",
+            conversationId: null,
+            remoteConversationId: "inflight_ok",
+            temporaryActive: true,
+            url: "https://gemini.google.com/app",
+          };
+        }
+        params.onProgress?.({ stage: "streaming", cid: "c_inflight_timeout" });
+        throw new Error("FAST_TIMEOUT: StreamGenerate aborted after 10000ms. [MCP_ORPHAN_CID:inflight_timeout]");
+      },
+    });
+    const jm = new JobManager(driver, new SessionStore(config.sessionsPath), queue);
+    managers.push(jm);
+
+    const askPromise = jm.submitAsk({ prompt: "complete-ok", wait: true });
+    await progressReady;
+    // Allow async crash-guard enqueue to flush
+    await new Promise((r) => setTimeout(r, 40));
+    const inflightRecords = await queue.list();
+    expect(inflightRecords).toHaveLength(1);
+    expect(inflightRecords[0]?.conversationId).toBe("inflight_ok");
+    expect(inflightRecords[0]?.reason).toBe("inflight_crash_guard");
+
+    // Running maintenance while active must NOT delete the inflight conversation
+    await jm.runMaintenance(true);
+    expect(deletedBatches).toEqual([]);
+
+    // Finish job normally -> immediately deleted and removed from queue
+    releaseGenerate();
+    const okRes = await askPromise;
+    expect(okRes.ok).toBe(true);
+    expect(deletedBatches).toContainEqual({ ids: ["inflight_ok"], authUser: undefined });
+    expect(await queue.list()).toEqual([]);
+
+    // Timeout error -> immediate delete AND delayed interrupted_resweep queued
+    const timeoutRes = await jm.submitAsk({ prompt: "timeout-case", wait: true });
+    expect(timeoutRes.ok).toBe(false);
+    expect(timeoutRes.job?.status).toBe("timed_out");
+    expect(timeoutRes.job?.cleanup).toEqual({ policy: "auto_delete", remoteDeleted: true });
+    expect(deletedBatches).toContainEqual({ ids: ["inflight_timeout"], authUser: undefined });
+    await new Promise((r) => setTimeout(r, 40));
+    const resweepRecords = await queue.list();
+    expect(resweepRecords).toHaveLength(1);
+    expect(resweepRecords[0]?.conversationId).toBe("inflight_timeout");
+    expect(resweepRecords[0]?.reason).toContain("interrupted_resweep");
+    expect(resweepRecords[0]!.nextAttemptAt).toBeGreaterThan(Date.now());
+  });
+
+  it("sweeps orphan Untitled ghost conversations safely while protecting normal titles, Untitled with turns, and user_bound chats", async () => {
+    const dir = await makeTempDir();
+    const config = makeConfig(dir);
+    const sessionStore = new SessionStore(config.sessionsPath);
+    const queue = new CleanupQueue(config.cleanupQueuePath);
+
+    let sidebar = [
+      { id: "ghost1", title: "Untitled", url: "https://gemini.google.com/app/ghost1", pinned: false, active: false },
+      { id: "user_untitled", title: "Untitled", url: "https://gemini.google.com/app/user_untitled", pinned: false, active: false },
+      { id: "bound_untitled", title: "Untitled", url: "https://gemini.google.com/app/bound_untitled", pinned: false, active: false },
+      { id: "normal1", title: "My Real Topic", url: "https://gemini.google.com/app/normal1", pinned: false, active: false },
+    ];
+
+    const { driver, deletedBatches } = makeMockDriver(config, {
+      listConversations: async () => ({ conversations: [...sidebar] }),
+      fastGetConversation: async ({ conversationId }) => {
+        if (conversationId === "ghost1") {
+          throw new Error(`CONVERSATION_NOT_FOUND: Conversation "${conversationId}" does not exist or was deleted on Gemini Web.`);
+        }
+        return {
+          conversationId,
+          url: `https://gemini.google.com/app/${conversationId}`,
+          title: "Untitled",
+          inProgress: false,
+          turns: [{ index: 0, userText: "hi", assistantMarkdown: "hello", assistantPlainText: "hello" }],
+        };
+      },
+      deleteConversations: async (ids, opts) => {
+        deletedBatches.push({ ids: [...ids], authUser: opts?.authUser });
+        sidebar = sidebar.filter((c) => !ids.includes(c.id));
+        return { deleted: [...ids], failed: [] };
+      },
+    });
+
+    const jm = new JobManager(driver, sessionStore, queue);
+    managers.push(jm);
+    await jm.bindUserSession({
+      sessionKey: "my-bound",
+      conversationId: "bound_untitled",
+      url: "https://gemini.google.com/app/bound_untitled",
+    });
+
+    const preview = await jm.sweepOrphanUntitledConversations({ dryRun: true });
+    expect(preview.candidates).toEqual([{ id: "ghost1", title: "Untitled", reason: "turns_not_found" }]);
+    expect(preview.skippedUserBound).toEqual(["bound_untitled"]);
+    expect(preview.skippedHasTurns).toEqual(["user_untitled"]);
+    expect(deletedBatches).toEqual([]);
+
+    const applied = await jm.sweepOrphanUntitledConversations({ dryRun: false });
+    expect(applied.deleted).toEqual(["ghost1"]);
+    expect(applied.verifiedRemoved).toEqual(["ghost1"]);
+    expect(applied.stillListed).toEqual([]);
+    expect(deletedBatches).toEqual([{ ids: ["ghost1"], authUser: undefined }]);
+    expect(sidebar.map((c) => c.id)).toEqual(["user_untitled", "bound_untitled", "normal1"]);
   });
 });

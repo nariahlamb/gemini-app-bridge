@@ -41,7 +41,7 @@ const ASK_INPUT = {
     .string()
     .min(1)
     .optional()
-    .describe("Model tier: defaults to 'Carbon' with high thinking (420s default timeout; avoid 'Hydrogen'). Use 'Neon' for fast/multimodal exploration (300s default timeout, high thinking by default), or fire parallel 'Carbon' + 'Neon' asks for dual-perspective research. Append '-medium' or '-low' only to lower thinking effort."),
+    .describe("Model tier: defaults to 'Neon' with high thinking (300s default timeout, Pro primary tier; legacy 'Carbon'/'Argon' auto-maps to 'Neon' in Pro mode). Use 'Hydrogen' for lightweight log/doc compaction. Append '-medium' or '-low' only to lower thinking effort."),
   gemId: z
     .string()
     .min(1)
@@ -111,7 +111,7 @@ const ASK_INPUT = {
     .min(5_000)
     .max(900_000)
     .optional()
-    .describe("Exact timeout in ms (default 420s Carbon; 300s Neon; 180s create_image; 360s/600s deep_research)."),
+    .describe("Exact timeout in ms (default 300s Neon; 180s Hydrogen/create_image; 420s Carbon in Ultra mode; 360s/600s deep_research)."),
 };
 
 const POLL_INPUT = {
@@ -152,9 +152,11 @@ const POLL_INPUT = {
 
 const SESSIONS_INPUT = {
   action: z
-    .enum(["list", "get", "bind", "delete", "clear"])
+    .enum(["list", "get", "bind", "delete", "clear", "purge_remote", "sweep_untitled"])
     .default("list")
-    .describe("Action on local sessionKey mappings."),
+    .describe(
+      "Action on local sessionKey mappings or orphan remote cleanup ('purge_remote' deletes specific conversationIds; 'sweep_untitled' detects & cleans orphan Untitled ghost chats safely).",
+    ),
   sessionKey: z
     .string()
     .min(1)
@@ -166,6 +168,25 @@ const SESSIONS_INPUT = {
     .min(1)
     .optional()
     .describe("Conversation ID (for action='bind')."),
+  conversationIds: z
+    .array(z.string().min(1))
+    .min(1)
+    .max(50)
+    .optional()
+    .describe("Remote conversation IDs or /app/<id> URLs to delete on action='purge_remote'."),
+  dryRun: z
+    .boolean()
+    .default(false)
+    .optional()
+    .describe("Preview orphan Untitled conversations without deleting on action='sweep_untitled'."),
+  limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(200)
+    .default(100)
+    .optional()
+    .describe("Max recent conversations to scan on action='sweep_untitled'."),
   deleteRemote: z
     .boolean()
     .default(true)
@@ -185,7 +206,7 @@ export function registerAskTools(
     {
       title: "Ask Gemini App",
       description:
-        "Unlimited-quota, zero-API-cost Gemini Web (1M+ context, autonomous multi-step Google Search & Deep Research sub-agent planning, cloud Python/data sandbox). Consolidate related questions & packed files/directories into one comprehensive call (or reuse one sessionKey) instead of spamming fragmented chats. One-shot calls auto-clean remote history; includeSources defaults to false.",
+        "Chrome 专用能力入口，限指定 Gem、NotebookLM、生图、Canvas 或特定远端会话。通用工作请先检查 gemini_orchestrator 的通知与任务。",
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -249,6 +270,7 @@ export function registerAskTools(
         return okToolResult(
           {
             ok: result.ok,
+            ...(result.offline ? { offline: true } : {}),
             ...(result.busy ? { busy: true } : {}),
             ...(result.handedOffToAsync ? { handedOffToAsync: true } : {}),
             ...(result.note ? { note: result.note } : {}),
@@ -359,7 +381,7 @@ export function registerAskTools(
       },
       inputSchema: SESSIONS_INPUT,
     },
-    async ({ action, sessionKey, conversationId, deleteRemote }) => {
+    async ({ action, sessionKey, conversationId, conversationIds, dryRun, limit, deleteRemote }) => {
       try {
         if (action === "list") {
           const sessions = await sessionStore.list();
@@ -404,6 +426,25 @@ export function registerAskTools(
           if (!sessionKey) return errorToolResult("sessionKey is required for action='delete'.");
           const outcome = await jobManager.deleteManagedSession(sessionKey, { deleteRemote });
           return okToolResult({ ok: true, sessionKey, ...outcome });
+        }
+
+        if (action === "purge_remote") {
+          if (!conversationIds || conversationIds.length === 0) {
+            return errorToolResult("conversationIds is required for action='purge_remote'.");
+          }
+          const outcome = await jobManager.purgeRemoteConversations(conversationIds);
+          return okToolResult({
+            ok: outcome.failed.length === 0 && outcome.stillListed.length === 0,
+            ...outcome,
+          });
+        }
+
+        if (action === "sweep_untitled") {
+          const outcome = await jobManager.sweepOrphanUntitledConversations({ dryRun, limit });
+          return okToolResult({
+            ok: outcome.failed.length === 0 && outcome.stillListed.length === 0,
+            ...outcome,
+          });
         }
 
         const outcome = await jobManager.clearManagedSessions({ deleteRemote });

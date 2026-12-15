@@ -9,6 +9,8 @@
 
 [English](README.md) | 简体中文
 
+> **新版双宿主协作**：Chrome 池、任务队列、仪表盘与 DSH / AGY 接入见[恢复说明](orchestrator/README.md)。以下为单实例流程；池模式不使用 `npm run onboard`。
+
 一个**零标签页、最小权限的 Gemini Web App MCP 桥接器 + Antigravity (AGY) 开箱即用插件**。让本地 AI 编程助手（Antigravity / Claude Code / Codex / Cursor / Windsurf 等）直接复用你日常浏览器已登录的 **Gemini Web 订阅额度**（`https://gemini.google.com/app`）——**无需 API Key、无需抓包拷贝 Cookie、无需开启 CDP 调试端口、零弹窗、零抢焦点**，并原生支持 **Gemini 4 `/skills` 云端技能管理** 与 **一键换号联通（`npm run onboard`）**。
 
 > **免责声明**：本项目为非官方社区开源工具，与 Google 无关。它通过复用你本机已登录的浏览器会话与非公开 Web 接口运行，Google 随时可能变更协议或触发风控。仅供个人本地开发与研究使用，严禁用于批量爬取或绕过登录、CAPTCHA、配额限制。
@@ -18,9 +20,9 @@
 ## 核心特性（v2.12.0）
 
 - **全程后台真静默（零标签页）**：日常对话、传文件/目录（≤64KB 文本自动内联）、`create_image` 生图落盘（传 `downloadImagesDir` 保存原图）、挂载 NotebookLM、查配额与用量等全部在浏览器 MV3 扩展后台直连完成——不弹新窗口、不切标签页、不抢你敲代码的输入焦点。
-- **原生适配 Gemini 4 `/skills` 云端技能**：支持零弹窗完成云端 Skills 的打包上传与增删改查。内置的 5 个辅助技能默认以 `enabled: false` 托管在云端，只有客户端点名调用（如传入 `gemId: "agy-code-auditor"`）时才临时挂载，**零污染日常网页聊天，绝不乱改你的全局 Saved Info**。
+- **原生适配 Gemini 4 `/skills` 云端技能**：支持零弹窗完成云端 Skills 的打包上传与增删改查。内置的 7 个辅助技能默认以 `enabled: false` 托管在云端，只有客户端点名调用（如传入 `gemId: "agy-code-auditor"`）时才临时挂载，**零污染日常网页聊天，绝不乱改你的全局 Saved Info**。
 - **用完即焚，侧边栏干干净净**：一次性调用默认走临时会话 + 持久化清理队列自动删远端记录。针对深度推理默认给足长超时——`Carbon`（网页版 **Code & complex / 高阶复杂推理**，420s 超时）、`Neon`（网页版 **Pro / Deeper analysis**，支持直接传 `"Pro"`，300s 超时）、`Hydrogen`（网页版 **Fast / Everyday help**，支持直接传 `"Fast"`）；支持双模型无锁并发、135s 超时平滑转异步轮询，以及 `GEMINI_AUTH_USER_POOL=0,1` 多账号池分流。
-- **Antigravity 开箱即用 + 一键换号运维**：内置 5 个调教好的云端副脑（代码交叉二审、一手资料考据、长文去 AI 味、项目记忆提炼、NotebookLM 长文档核查）。浏览器换了 Google 账号后，在仓库目录跑一行 `npm run onboard` 就能自动清旧缓存、拉起守护进程、验配额并重新同步好全部技能。
+- **Antigravity 开箱即用 + 一键换号运维**：内置 7 个调教好的云端副脑（代码交叉二审、一手资料考据、长文去 AI 味、项目记忆提炼、NotebookLM 长文档核查）。浏览器换了 Google 账号后，在仓库目录跑一行 `npm run onboard` 就能自动清旧缓存、拉起守护进程、验配额并重新同步好全部技能。
 
 ```mermaid
 flowchart LR
@@ -70,13 +72,13 @@ npm run build
 3. 点击 **加载已解压的扩展程序**，选择本项目的 `extension/` 目录。
 4. **时序说明**：此时本地守护进程尚未启动，点开扩展图标如果显示 **未连接 / Disconnected（待命）属完全正常现象**。继续执行下一步 `npm run onboard`（或在 MCP 客户端里启动连接，由 `--connect` 自动拉起 `127.0.0.1:17321` 守护进程）后，扩展会在约 1 秒内自动变为 **已连接 / Connected**。
 
-### 4. 一键联通并同步 5 大云端副脑（全客户端 / 跨平台通用）
+### 4. 一键联通并同步 7 大云端副脑（全客户端 / 跨平台通用）
 
 无论你用的是 Antigravity 还是 Claude Code / Cursor，无论 Windows CMD、PowerShell、macOS 还是 Linux，直接在仓库目录执行：
 
 ```bash
 # 首次联通，或日后浏览器更换 Google 账号时执行：
-# 自动拉起守护进程 + 清旧登录缓存 + 验配额 + 幂等同步 5 个云端 Skills
+# 自动拉起守护进程 + 清旧登录缓存 + 验配额 + 幂等同步 7 个云端 Skills
 npm run onboard
 
 # 如果同浏览器登录了多个 Google 号，切换到第 2 个号（/u/1）并设为默认槽位：
@@ -127,17 +129,19 @@ env = { GEMINI_DRIVER = "extension" }
 
 ---
 
-## 内置 5 大云端 Native Skills（默认 `enabled: false`，按需挂载）
+## 内置 7 大云端 Native Skills（默认 `enabled: false`，按需挂载）
 
 通过 `npm run onboard` 或 `npm run sync-skills` 幂等同步到你的 Gemini `/skills` 云端，发起 `gemini_ask` 时直接传短 slug 即可临时激活：
 
 | `gemId`（短 slug） | 推荐模型（对应网页端） | 典型用途 |
 | --- | --- | --- |
-| `agy-memory-distiller` | `Carbon`（高阶复杂推理） | 工作区长期记忆（`MEMORY.md` / `LEARNINGS.md`）去重提炼 |
+| `agy-memory-distiller` | `Neon`（Pro） | 工作区长期记忆（`MEMORY.md` / `LEARNINGS.md`）去重提炼 |
 | `agy-evidence-scout` | `Neon`（Pro / 深度分析） | 外部一手资料调研（GitHub / 论文 / 官方博客，带直链与冲突栏） |
-| `agy-code-auditor` | `Carbon`（高阶复杂推理） | 独立代码与安全交叉二审（输出 P0/P1/P2 + Gate Verdict） |
-| `agy-prose-critic` | `Carbon`（高阶复杂推理） | 技术文章与长文去 AI 味审稿（只报原句病症，不代写） |
-| `agy-continuity-checker` | `Carbon`（高阶复杂推理） | 配合 NotebookLM（`notebookIds`）核查大型项目文档、架构规范或长篇设定集的前后冲突 |
+| `agy-code-auditor` | `Neon`（Pro） | 独立代码与安全交叉二审（输出 P0/P1/P2 + Gate Verdict） |
+| `agy-prose-critic` | `Neon`（Pro） | 技术文章与长文去 AI 味审稿（只报原句病症，不代写） |
+| `agy-continuity-checker` | `Neon`（Pro） | 配合 NotebookLM（`notebookIds`）核查大型项目文档、架构规范或长篇设定集的前后冲突 |
+| `agy-local-architect` | `Neon` | 架构分析与补丁草案 |
+| `agy-log-compactor` | `Hydrogen` | 测试日志与长文档摘要 |
 
 ---
 
