@@ -1,184 +1,147 @@
-# gemini-app-bridge
+# Gemini App Bridge
+
+**让编程助手用上你已经登录的 Gemini 网页版。** 一个人用，装个 Chrome 扩展就能接 MCP；想让几个任务同时跑，再加本地调度器。
+
+[English](README.md) · [多实例安装](orchestrator/README.md) · [安全说明](SECURITY.md) · [MIT](LICENSE)
 
 [![CI](https://github.com/nariahlamb/gemini-app-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/nariahlamb/gemini-app-bridge/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20-339933.svg)](package.json)
-[![Version](https://img.shields.io/badge/Version-2.12.0-6366f1.svg)](package.json)
-[![Chrome MV3](https://img.shields.io/badge/Chrome%20Extension-MV3-4285F4.svg)](extension/manifest.json)
-[![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-1e293b.svg)](https://linux.do)
 
-[English](README.md) | 简体中文
+在编辑器和 Gemini 网页之间来回复制已经够烦了。更烦的是：**查资料的那条还没回，又想开一条看日志。等两边都回了，还得记住下一句该追问谁。**
 
-> **新版双宿主协作**：Chrome 池、任务队列、仪表盘与 DSH / AGY 接入见[恢复说明](orchestrator/README.md)。以下为单实例流程；池模式不使用 `npm run onboard`。
+现在可以把两件事分开交给 Gemini，自己继续写代码。调研任务会请求附上来源，日志分析走另一条会话；回头问“第二条证据在哪”，调度器会把追问送回原来的实例。只有一个实例也能用，任务会排队。
 
-一个**零标签页、最小权限的 Gemini Web App MCP 桥接器 + Antigravity (AGY) 开箱即用插件**。让本地 AI 编程助手（Antigravity / Claude Code / Codex / Cursor / Windsurf 等）直接复用你日常浏览器已登录的 **Gemini Web 订阅额度**（`https://gemini.google.com/app`）——**无需 API Key、无需抓包拷贝 Cookie、无需开启 CDP 调试端口、零弹窗、零抢焦点**，并原生支持 **Gemini 4 `/skills` 云端技能管理** 与 **一键换号联通（`npm run onboard`）**。
+> 非 Google 官方项目。无需另配 Gemini API Key，也不用手动导出 Cookie。**本机运行的是桥接和调度，不是模型**：提交的提示词、附件和选定源码会发给 Gemini。功能、额度和可用模型取决于账号与网页版本。
 
-> **免责声明**：本项目为非官方社区开源工具，与 Google 无关。它通过复用你本机已登录的浏览器会话与非公开 Web 接口运行，Google 随时可能变更协议或触发风控。仅供个人本地开发与研究使用，严禁用于批量爬取或绕过登录、CAPTCHA、配额限制。
+## 先选一条路
 
----
+| 你想做什么 | 装什么 | 从哪开始 |
+| --- | --- | --- |
+| 在 Claude Code、Cursor、Codex 或其他 MCP 客户端里直接问 Gemini、生成图片、指定 Gem 或 NotebookLM | Bridge + Chrome 扩展，19 个工具 | 下方路线 A |
+| 并行调研、跟进长任务、分配多个 Chrome 个人资料、查看队列 | Bridge + 调度器，另有 7 个工具 | [路线 B：完整安装](orchestrator/README.md) |
+| 让 DeepSeek Harness（DSH）或 Antigravity（AGY）按需自动派单 | 路线 B + 可选宿主钩子 | [先手动跑通，再装钩子](orchestrator/README.md#hosts) |
 
-## 核心特性（v2.12.0）
+**A、B 不用按顺序装。** A 会在扩展目录生成单实例配置；B 要用不含这份配置的扩展目录，按 Chrome 个人资料分别配对。只装调度器不会自动获得生图等直连工具。
 
-- **全程后台真静默（零标签页）**：日常对话、传文件/目录（≤64KB 文本自动内联）、`create_image` 生图落盘（传 `downloadImagesDir` 保存原图）、挂载 NotebookLM、查配额与用量等全部在浏览器 MV3 扩展后台直连完成——不弹新窗口、不切标签页、不抢你敲代码的输入焦点。
-- **原生适配 Gemini 4 `/skills` 云端技能**：支持零弹窗完成云端 Skills 的打包上传与增删改查。内置的 7 个辅助技能默认以 `enabled: false` 托管在云端，只有客户端点名调用（如传入 `gemId: "agy-code-auditor"`）时才临时挂载，**零污染日常网页聊天，绝不乱改你的全局 Saved Info**。
-- **用完即焚，侧边栏干干净净**：一次性调用默认走临时会话 + 持久化清理队列自动删远端记录。针对深度推理默认给足长超时——`Carbon`（网页版 **Code & complex / 高阶复杂推理**，420s 超时）、`Neon`（网页版 **Pro / Deeper analysis**，支持直接传 `"Pro"`，300s 超时）、`Hydrogen`（网页版 **Fast / Everyday help**，支持直接传 `"Fast"`）；支持双模型无锁并发、135s 超时平滑转异步轮询，以及 `GEMINI_AUTH_USER_POOL=0,1` 多账号池分流。
-- **Antigravity 开箱即用 + 一键换号运维**：内置 7 个调教好的云端副脑（代码交叉二审、一手资料考据、长文去 AI 味、项目记忆提炼、NotebookLM 长文档核查）。浏览器换了 Google 账号后，在仓库目录跑一行 `npm run onboard` 就能自动清旧缓存、拉起守护进程、验配额并重新同步好全部技能。
+## 两条路线都要先构建
 
-```mermaid
-flowchart LR
-  A["AI Agent (Antigravity / Claude Code / Cursor / Codex)"] -->|"stdio (--connect)"| B["本地守护进程 (127.0.0.1:17321)"]
-  B <-->|"本机 WS + 双向 HMAC-SHA256"| C["Chrome / Vivaldi MV3 Service Worker (零标签页)"]
-  C <-->|"同源会话直连"| D["gemini.google.com (/app & /skills)"]
-```
+准备 Git、Node.js 24（含 npm）和 Chrome 116+。先在 Chrome 里确认能正常打开 [Gemini](https://gemini.google.com/app) 并对话。调度器和 Python 管理命令还需 Python 3.10+；调度器要求能直接执行 `python`。
 
----
-
-## 环境要求
-
-- **Node.js `>= 20`**
-- **Python `>= 3.10`**（仅运行 `npm run onboard` / `sync-skills` / `health` 等运维命令时需要）
-- **Chrome / Vivaldi / Edge / Brave**（Chromium 116+），且已在其中登录 `https://gemini.google.com/app`（只需浏览器保持打开，不需要一直开着 Gemini 标签页）
-
----
-
-## 快速上手（3 分钟，跨平台）
-
-### 1. 克隆并构建
-
-```bash
+```sh
 git clone https://github.com/nariahlamb/gemini-app-bridge.git
 cd gemini-app-bridge
-npm install --omit=optional   # 如需 Playwright 兜底模式可直接运行 npm install
+npm ci
 npm run build
 ```
 
-### 2. 一键配对（二选一）
+后面的命令都从仓库根目录执行。选 B 的朋友直接去[注册第一个实例](orchestrator/README.md#profile)，**跳过下面的单实例 setup**。
 
-- **Antigravity (AGY) 用户（推荐：自动配对 + 安装插件 + 写入本机 `mcp_config.json`）**：
-  ```bash
-  npm run setup:agy
-  ```
-- **Claude Code / Cursor / Codex 等通用 MCP 客户端**：
-  ```bash
-  npm run setup
-  ```
+## 路线 A：让客户端先收到一句回复
 
-以上命令会在系统应用数据目录生成 64 位随机 HMAC 密钥 `bridge.json`，并自动写入已 `.gitignore` 的 `extension/local-config.json` 实现免手填配对。
+### 1. 生成本机配对配置
 
-### 3. 在浏览器加载扩展
+通用 MCP 客户端执行：
 
-1. 打开已登录 Gemini 的 Chrome / Vivaldi / Edge，进入 `chrome://extensions`（Vivaldi 为 `vivaldi://extensions`）。
-2. 开启右上角 **开发者模式**。
-3. 点击 **加载已解压的扩展程序**，选择本项目的 `extension/` 目录。
-4. **时序说明**：此时本地守护进程尚未启动，点开扩展图标如果显示 **未连接 / Disconnected（待命）属完全正常现象**。继续执行下一步 `npm run onboard`（或在 MCP 客户端里启动连接，由 `--connect` 自动拉起 `127.0.0.1:17321` 守护进程）后，扩展会在约 1 秒内自动变为 **已连接 / Connected**。
-
-### 4. 一键联通并同步 7 大云端副脑（全客户端 / 跨平台通用）
-
-无论你用的是 Antigravity 还是 Claude Code / Cursor，无论 Windows CMD、PowerShell、macOS 还是 Linux，直接在仓库目录执行：
-
-```bash
-# 首次联通，或日后浏览器更换 Google 账号时执行：
-# 自动拉起守护进程 + 清旧登录缓存 + 验配额 + 幂等同步 7 个云端 Skills
-npm run onboard
-
-# 如果同浏览器登录了多个 Google 号，切换到第 2 个号（/u/1）并设为默认槽位：
-npm run onboard -- --auth-user 1 --set-default
+```sh
+npm run setup
 ```
 
-> 常用速查：`npm run health`（一键体检）、`npm run sync-skills`（仅同步技能清单）。
+如果使用 Antigravity 插件，**改为**执行 `npm run setup:agy`。它已包含上面一步，还会把插件复制到 `~/.gemini/config/plugins/gemini-app/`，写入本机 MCP 配置。已有自定义插件配置请先备份。这个命令不安装调度器。
 
-### 5. 注册到通用 MCP 客户端（非 AGY 用户）
+### 2. 加载扩展，注册 MCP
 
-> **Windows 用户注意**：在 JSON 配置文件中填写绝对路径时，请统一使用 **正斜杠**（例如 `"E:/github/gemini-app-bridge/dist/index.js"`）或 **双反斜杠 `\\`**，切勿使用单反斜杠 `\`，否则客户端会因 JSON 解析失败亮红灯。
+1. 在登录了 Gemini 的 Chrome 个人资料里打开 `chrome://extensions`，启用「开发者模式」→「加载已解压的扩展程序」，选仓库里的 [extension/](extension/)。
+2. 通用客户端把 setup 打印的 `mcpServers` 条目合并到现有配置。AGY 插件用户重启宿主即可，不必重复添加。**此时弹窗显示未连接不一定是故障**：客户端首次启动 MCP 后，`--connect` 才会按需启动本机服务，默认端口 `17321`。
+3. 重启客户端或重载 MCP，打开新会话。若客户端找不到 Node，把 `command` 改成 Node 可执行文件的绝对路径。
 
-**Claude Code CLI**：
-```bash
-claude mcp add gemini-app -e GEMINI_DRIVER=extension -- node /abs/path/to/gemini-app-bridge/dist/index.js --connect
-```
+<details>
+<summary>没保存终端输出？展开看 JSON 和 Codex TOML 示例</summary>
 
-**Cursor (`.cursor/mcp.json`) / 通用 MCP JSON**：
+替换成实际的绝对路径。Windows 的 JSON 路径可以直接写正斜杠。
+
 ```json
 {
   "mcpServers": {
     "gemini-app": {
       "command": "node",
-      "args": ["E:/github/gemini-app-bridge/dist/index.js", "--connect"],
-      "env": {
-        "GEMINI_DRIVER": "extension"
-      }
+      "args": ["D:/tools/gemini-app-bridge/dist/index.js", "--connect"],
+      "env": { "GEMINI_DRIVER": "extension" }
     }
   }
 }
 ```
 
-**Codex (`~/.codex/config.toml`)**：
+Codex 的 `~/.codex/config.toml`：
+
 ```toml
 [mcp_servers.gemini-app]
 command = "node"
-args = ["/abs/path/to/gemini-app-bridge/dist/index.js", "--connect"]
+args = ["/absolute/path/to/gemini-app-bridge/dist/index.js", "--connect"]
 env = { GEMINI_DRIVER = "extension" }
 ```
 
-### 6. 日常怎么调？（自然语言直接喊）
+</details>
 
-配好之后不用记底层 19 个工具名，直接在 Antigravity / Claude Code / Cursor 输入框里用人话点名即可：
+### 3. 在客户端里试一次
 
-- **交叉审代码**：「调 `gemini-app` 挂上 `agy-code-auditor`，帮我二审一下当前未提交的 diff 有没有并发或安全漏洞」
-- **查外部一手资料**：「让 `gemini-app` 用 `agy-evidence-scout` 搜一下 XXX 库最新的破坏性更新，带官方链接回来」
-- **连知识库核查**：「列出我的 NotebookLM 笔记本，挑《项目架构规范》那本检查下刚才写的接口有没有冲突」
+> 先调用 `gemini_status`，参数 `{"ensureOpen":false}`。如果 `diagnostics.extensionConnected` 和 `zeroTabReady` 都为 true，再调用 `gemini_ask`，让它只回复「连接成功」。如果返回 jobId，就用 `gemini_poll` 跟进同一条任务。
 
----
+工具列表里能搜到它，只说明注册成功；两个状态为真，说明扩展连上了；**拿到实际回答**才说明这次调用跑通。遇到登录或人工验证，请回 Chrome 完成。
 
-## 内置 7 大云端 Native Skills（默认 `enabled: false`，按需挂载）
+## 连上以后能怎么玩？
 
-通过 `npm run onboard` 或 `npm run sync-skills` 幂等同步到你的 Gemini `/skills` 云端，发起 `gemini_ask` 时直接传短 slug 即可临时激活：
+下面是给编程助手的提示词，直接改成自己的需求即可。用的是工具的短名，客户端可能会加服务名前缀。
 
-| `gemId`（短 slug） | 推荐模型（对应网页端） | 典型用途 |
-| --- | --- | --- |
-| `agy-memory-distiller` | `Neon`（Pro） | 工作区长期记忆（`MEMORY.md` / `LEARNINGS.md`）去重提炼 |
-| `agy-evidence-scout` | `Neon`（Pro / 深度分析） | 外部一手资料调研（GitHub / 论文 / 官方博客，带直链与冲突栏） |
-| `agy-code-auditor` | `Neon`（Pro） | 独立代码与安全交叉二审（输出 P0/P1/P2 + Gate Verdict） |
-| `agy-prose-critic` | `Neon`（Pro） | 技术文章与长文去 AI 味审稿（只报原句病症，不代写） |
-| `agy-continuity-checker` | `Neon`（Pro） | 配合 NotebookLM（`notebookIds`）核查大型项目文档、架构规范或长篇设定集的前后冲突 |
-| `agy-local-architect` | `Neon` | 架构分析与补丁草案 |
-| `agy-log-compactor` | `Hydrogen` | 测试日志与长文档摘要 |
-
----
-
-## 全部 19 个 MCP 工具
-
-- **核心**：`gemini_ask`、`gemini_poll`（支持单 `jobId` 与批量 `jobIds`）、`gemini_sessions`、`gemini_status`、`gemini_usage`、`gemini_wait_for_ready`
-- **Native Skills / 知识库 / 云端定时**：`gemini_gems`（v2.12 新增，零标签页 `/skills` CRUD 与开关，底层通过纯 JS PKZIP + CRC-32 与 Scotty `agent_skills` 上传）、`gemini_list_gems`、`gemini_list_notebooks`（配合 `notebookIds`）、`gemini_tasks`（Scheduled Actions）
-- **会话与模型**：`gemini_list_conversations`、`gemini_get_conversation`、`gemini_open_conversation`、`gemini_new_chat`、`gemini_list_models`、`gemini_select_model`
-- **DOM / 兼容**：`gemini_send_message`、`gemini_stop_generation`、`gemini_screenshot`（仅 Playwright/CDP 模式）
-
----
-
-## 安全与最小权限矩阵
-
-完整威胁模型与漏洞披露说明见 [SECURITY.md](SECURITY.md)。
-
-| 安全防线 | 保障机制（由 `npm run check` 静态强制校验） |
+| 任务 | 可以这样说 |
 | --- | --- |
-| **最小扩展权限** | 仅申请 `tabs`、`scripting`、`storage`、`alarms`；**绝不申请** `cookies`、`<all_urls>`、`debugger`、`activeTab`、`webRequest`。 |
-| **精准域名白名单** | 仅限 `gemini.google.com`、`content-push.googleapis.com` 与 Google 图片 CDN。 |
-| **本机双向认证** | 仅监听 `127.0.0.1`，校验 `Host` 与 `chrome-extension://` `Origin`，执行双向 HMAC-SHA256 握手。 |
-| **零弹窗 / 零抢焦点** | `scripts/check-guardrails.mjs` 静态禁止 `chrome.windows.create`、`focused: true` 及无条件 `active: true`。 |
-| **外发敏感信息拦截** | 引擎上传拦截 + `cli.py redact-check` 预检，拒绝 `.env*`、私钥、Token、Cookie 及符号链接。 |
-| **绝不绕过人机校验** | 遇到登录失效、2FA 或 CAPTCHA 立即停机返回 `needs_login` / `needs_human_verification`。 |
+| 查资料 | 用 `gemini_ask` 对比 Node 22 和 24 的 SQLite 支持，设 `includeSources: true`，把结论和原文链接分开列。 |
+| 继续追问 | 用 `sessionKey: "sqlite-notes"` 开始讨论，下一轮继续用同一个 key。一次性问题用 `isolation: "temporary"`，不要同时传会话标识。 |
+| 生成图片 | 用 `feature: "create_image"` 画一张复古像素风的服务器机房，`downloadImagesDir` 指向本机输出目录，完成后告诉我 `savedImages` 里的路径。 |
+| 基于资料答题 | 先用 `gemini_list_notebooks` 列出可见笔记本，等我选定后用 `notebookIds` 传给 `gemini_ask`。 |
+| 长文报告 | 设 `wait: false`，用返回的 `jobId` 取件；`saveToFile` 用来保存 Markdown，不是图片目录。 |
 
----
+直连默认用 `Neon`，轻量任务可选 `Hydrogen`。扩展中的 Pro / Ultra 选项要和实际账号对应，不会改变订阅权益。部分操作可在后台完成，指定旧对话等场景可能仍需网页交互。扩展模式不提供网页截图。
 
-## 开发与验证
+<details>
+<summary>直连的 19 个工具，以及可选的 7 个云端技能</summary>
 
-```bash
-npm run check      # 最小权限、零弹窗、三处版本号一致与全仓隐私路径守卫
-npm run build      # TypeScript 编译
-npm test           # 全量单测 + 扩展 E2E + Playwright 集成测试（105 条用例）
+| 用途 | 工具 |
+| --- | --- |
+| 问答与任务 | `gemini_ask`、`gemini_poll`、`gemini_sessions` |
+| 连接与状态 | `gemini_status`、`gemini_usage`、`gemini_wait_for_ready`、`gemini_screenshot`（仅 Playwright/CDP） |
+| 模型与专用能力 | `gemini_list_models`、`gemini_select_model`、`gemini_list_gems`、`gemini_gems`、`gemini_list_notebooks`、`gemini_tasks` |
+| 网页会话 | `gemini_list_conversations`、`gemini_get_conversation`、`gemini_open_conversation`、`gemini_new_chat`、`gemini_send_message`、`gemini_stop_generation` |
+
+[七个角色模板](integrations/antigravity-plugin/gems/agy-gems.json)覆盖资料考据、代码审阅、架构草案、日志整理、记忆整理、文稿审阅和设定核对。**普通问答不需要同步。** 仅预览本地清单：
+
+```sh
+python integrations/antigravity-plugin/cli.py sync-gems --dry-run
 ```
 
-## 致谢与开源协议
+确认要写入自己的 Gemini 账号后才运行 `npm run sync-skills`。单实例的 `npm run onboard` 会重新加载连接、检查状态并尝试同步技能，也不是安装必选项。存在池注册表时不要用它管理实例。
 
-- 本项目底层 MCP 引擎与 MV3 桥接基础源自开源项目 [Xhhemoing/gemini-app-mcp](https://github.com/Xhhemoing/gemini-app-mcp)（MIT License），在此基础上升级至 `v2.12.0`（适配 Gemini 4 Native `/skills` 零标签页全套管理、跨平台 `npm run onboard` 一键换号、冷启动重试、Antigravity 插件生态与运维工具链）。
-- 社区友链与致谢：[LINUX DO](https://linux.do) — 欢迎来 LINUX DO 社区交流与反馈。
-- 协议：[MIT](LICENSE)
+</details>
+
+## 路线 B：把任务挂到本地看板上
+
+[按指南完成配对和工作区授权](orchestrator/README.md)后，打开 [本机面板](http://127.0.0.1:17421/)。试着对助手说：
+
+> 用 `gemini_delegate_batch` 发两条独立任务，一条查 Node 内置 SQLite 的版本差异，另一条列出迁移测试清单。分别用 `research`、`test` 两个 lane。不要附带文件。两边回来后，告诉我哪些测试能直接验证第一条的结论。
+
+- 每个在线实例同时执行一条。不同 lane 有空闲实例就能并行；同一宿主、工作区和会话内，复用 lane 可以追问。面板的 5h / 7d 是本地调用计数，不是官方剩余额度。
+- 需要改代码时，明确列出 `files` 和 `writeScope`。调度器保存候选文件、补丁和检查报告，**不会直接覆盖工作区**。静态检查通过也不等于项目测试通过。
+- 调度器返回的是任务 `id`，用 `gemini_collect` 取件。别拿它去调直连的 `gemini_poll`。看到 `[GMO]` 通知先取已有任务，别重复发。
+
+## 排错与验证
+
+| 现象 | 先检查 |
+| --- | --- |
+| 客户端没有工具 | 确认构建生成了 `dist/index.js`，入口用绝对路径，配置已被客户端重载。 |
+| 扩展一直未连接 | 核对 Chrome 个人资料、扩展目录和端口。单实例可在扩展弹窗导入 setup 输出中指定的 `bridge.json`；池模式只导入该实例自己的文件。 |
+| `workspace disabled` / 一直排队 | 查 [工作区策略和队列状态](orchestrator/README.md#policy)。授权目录要与任务的工作区根对应。 |
+| `quota` / `uncertain` | 先核对额度或原任务状态，不要直接重发。 |
+
+开发验证：`npm run check` → `npm run build` → `npm test`。浏览器测试需要可启动的 Chrome 或 Playwright Chromium（`npx playwright install chromium`）。调度器另跑 `node --test orchestrator/*.test.mjs orchestrator/hosts/tests/*.test.mjs`。
+
+配对文件、任务正文和候选产物只留本机，不要贴进 Issue 或论坛截图。脱敏检查是辅助措施，提交前仍要自己核对。请遵守所用服务的条款和额度限制。
+
+基于 [Xhhemoing/gemini-app-mcp](https://github.com/Xhhemoing/gemini-app-mcp) 扩展，按 [MIT](LICENSE) 许可发布。感谢 [LINUX DO](https://linux.do) 社区的讨论与反馈。

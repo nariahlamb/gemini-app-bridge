@@ -1,181 +1,238 @@
-# gemini-app-bridge
+# Gemini App Bridge
+
+**Use Gemini Web from your MCP client, with the Chrome profile you already use.** Start with one browser extension. Add the local orchestrator when you want a queue, parallel tasks and a dashboard.
+
+[**简体中文 · 安装与使用**](README.zh-CN.md) · [Multi-profile setup](#pool) · [Security](SECURITY.md) · [MIT](LICENSE)
 
 [![CI](https://github.com/nariahlamb/gemini-app-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/nariahlamb/gemini-app-bridge/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20-339933.svg)](package.json)
-[![Version](https://img.shields.io/badge/Version-2.12.0-6366f1.svg)](package.json)
-[![Chrome MV3](https://img.shields.io/badge/Chrome%20Extension-MV3-4285F4.svg)](extension/manifest.json)
-[![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-1e293b.svg)](https://linux.do)
 
-[简体中文](README.zh-CN.md) | English
+Suppose you're checking a migration. You want one conversation to look up the release notes and another to turn a failure log into a test plan. The orchestrator keeps the two threads separate. You can keep coding, collect both results later and follow up on the original thread. With one profile the requests queue; with two available profiles they can run in parallel.
 
-> **Multi-profile backup:** see the [orchestrator restore guide](orchestrator/README.md) for the Chrome pool, queue, dashboard and DSH / AGY adapters (Node 24). The walkthrough below is for standalone mode; do not run onboarding in pool mode.
+> Unofficial project, not affiliated with Google. No separate Gemini API key or manual cookie export is required. The bridge and scheduler run locally; **inference does not**. Submitted prompts, files and attachments go to Gemini. Availability, models and usage limits depend on your account and the web app.
 
-A **zero-tab, minimal-permission Gemini Web App MCP bridge + turnkey Antigravity (AGY) plugin** that lets local AI coding agents (Antigravity, Claude Code, Codex, Cursor, Windsurf, etc.) reuse your signed-in **Gemini Web App** subscription (`https://gemini.google.com/app`)—with **no API key**, **no cookie export**, **no Chrome CDP flags**, **zero popups**, **zero focus stealing**, plus **Gemini 4 Native `/skills` cloud sync** and **one-command account switching (`npm run onboard`)**.
+## Pick a starting point
 
-> **Disclaimer**: This is an unofficial community tool and is not affiliated with or endorsed by Google. It reuses your local signed-in browser session and non-public Gemini Web endpoints, which Google may change at any time. Intended strictly for personal local development and research—never use it to bypass login, CAPTCHA, rate limits, or Google's Terms of Service.
+| Goal | Use |
+| --- | --- |
+| Ask a question, generate an image, use a specific Gem, NotebookLM notebook or Canvas | [A. Direct bridge](#direct) · 19 MCP tools |
+| Schedule independent tasks, follow up on a thread, review candidate patches | [B. Orchestrator](#pool) · 7 MCP tools |
+| Automatically dispatch selected user requests from DeepSeek Harness (DSH) and Antigravity (AGY) | [Optional host hooks](#hosts) after B |
 
----
+**A and B are alternatives, not two mandatory steps.** A writes a single-instance configuration inside the extension directory. B needs a clean extension directory and separate pairing per profile. The orchestrator does not expose the direct bridge's image, Gem or notebook tools.
 
-## Highlights (v2.12.0)
+## Build once
 
-- **Silent Zero-Tab Execution**: Prompts, file/directory uploads (small text files `<=64KB` auto-inlined), `create_image` (use `downloadImagesDir` to save images to disk), NotebookLM lookups, and usage checks run directly inside the MV3 Service Worker—no new windows, no tab switching, no focus stealing.
-- **Native Gemini 4 `/skills` Cloud Sync**: Manage cloud Skills zero-tab with zero popups. The 7 built-in specialist skills stay hosted with `enabled: false` by default and mount only when explicitly requested (e.g., `gemId: "agy-code-auditor"`), keeping your everyday Gemini Web chats 100% unpolluted (never touches global Saved Info).
-- **Zero-Residue Cleanup & Clear Model Tiers**: One-shot asks use temporary chats plus a durable cleanup queue so your Gemini sidebar stays clean. Generous timeouts by tier: `Carbon` (Web UI **Code & complex**, 420s default), `Neon` (Web UI **Pro / Deeper analysis**, alias `"Pro"`, 300s default), and `Hydrogen` (Web UI **Fast / Everyday help**, alias `"Fast"`). Supports lock-free parallel runs, 135s sync-to-async handoff, and `GEMINI_AUTH_USER_POOL=0,1` multi-account failover.
-- **Turnkey Antigravity Plugin + One-Command Account Switch**: Ships 7 ready-to-use specialist cloud skills and a cross-platform `npm run onboard` command that starts the daemon, clears stale session caches, checks quota, and syncs all 7 skills in one shot whenever you switch Google accounts.
+Use Node.js 24 with npm, Git and Chrome 116+. Verify that you can chat at [Gemini Web](https://gemini.google.com/app). The orchestrator and management CLI also need Python 3.10+; the orchestrator invokes `python` by name.
 
-```mermaid
-flowchart LR
-  A["AI Agent (Antigravity / Claude Code / Cursor / Codex)"] -->|"stdio (--connect)"| B["Local Daemon (127.0.0.1:17321)"]
-  B <-->|"Loopback WS + Mutual HMAC-SHA256"| C["Chrome / Vivaldi MV3 Service Worker (Zero Tabs)"]
-  C <-->|"Same-Origin Session RPC"| D["gemini.google.com (/app & /skills)"]
-```
-
----
-
-## Prerequisites
-
-- **Node.js `>= 20`**
-- **Python `>= 3.10`** (only needed for `npm run onboard` / `sync-skills` / `health`)
-- **Chrome / Vivaldi / Edge / Brave** (Chromium 116+) signed in to `https://gemini.google.com/app` (keep the browser running; no Gemini tab needs to stay open)
-
----
-
-## Quick Start (3 Minutes, Cross-Platform)
-
-### 1. Clone & Build
-
-```bash
+```sh
 git clone https://github.com/nariahlamb/gemini-app-bridge.git
 cd gemini-app-bridge
-npm install --omit=optional   # or `npm install` if you also want Playwright fallback
+npm ci
 npm run build
 ```
 
-### 2. Auto-Pair & Install (Pick One)
+Run the commands below from the repository root. For a pool, [skip directly to B](#pool).
 
-- **Antigravity (AGY) users (recommended — pairs bridge + installs plugin + writes machine-local `mcp_config.json`)**:
-  ```bash
-  npm run setup:agy
-  ```
-- **Claude Code / Cursor / Codex / Generic MCP clients**:
-  ```bash
-  npm run setup
-  ```
+<a id="direct"></a>
+## A. Direct bridge
 
-This generates a local 64-char HMAC token in your OS app-data folder (`bridge.json`) and writes the gitignored `extension/local-config.json` for zero-copy pairing.
+### 1. Generate the local pairing files
 
-### 3. Load the Extension
-
-1. Open `chrome://extensions` (or `vivaldi://extensions` / `edge://extensions`) in your signed-in browser.
-2. Enable **Developer mode**.
-3. Click **Load unpacked** and select this repository's `extension/` directory.
-4. **Expected initial state**: Because the local daemon has not started yet, the extension popup will show **Disconnected / standby** right after loading—this is normal. Once you run `npm run onboard` in Step 4 (or connect from your MCP client in Step 5, which auto-starts `127.0.0.1:17321`), it switches to **Connected** within ~1 second.
-
-### 4. One-Command Onboarding & Cloud Skill Sync (All Clients & OSes)
-
-Works across Windows CMD, PowerShell, macOS, and Linux from the repo root—whether you use Antigravity, Claude Code, or Cursor:
-
-```bash
-# First-time onboarding, or anytime you switch Google accounts in your browser:
-npm run onboard
-
-# Switch to a secondary account slot (/u/1) and save it as default:
-npm run onboard -- --auth-user 1 --set-default
+```sh
+npm run setup
 ```
 
-> Also available: `npm run health` and `npm run sync-skills`.
+For the **Antigravity plugin**, run `npm run setup:agy` **instead**. It includes setup, copies the plugin to `~/.gemini/config/plugins/gemini-app/` and writes the plugin's local MCP configuration. Back up any customizations first. This does not install the orchestrator.
 
-### 5. Register in Generic MCP Clients
+### 2. Load the extension and connect your client
 
-> **Windows JSON note**: Always use **forward slashes** (e.g. `"E:/github/gemini-app-bridge/dist/index.js"`) or **escaped backslashes `\\`** in JSON files—single backslashes `\` will break JSON parsing.
+1. Open `chrome://extensions` in the signed-in Chrome profile. Enable **Developer mode**, choose **Load unpacked** and select [extension/](extension/).
+2. Merge the `mcpServers` entry printed by setup into your MCP client's configuration. AGY plugin users can restart the host instead of adding a second entry. The popup may say **Disconnected** until the client launches the server. The `--connect` argument starts the local daemon on demand, normally on port `17321`.
+3. Reload MCP or restart the client and start a new conversation. Use an absolute path to Node if your client cannot find it.
 
-**Claude Code CLI**:
-```bash
-claude mcp add gemini-app -e GEMINI_DRIVER=extension -- node /abs/path/to/gemini-app-bridge/dist/index.js --connect
-```
+<details>
+<summary>Generic JSON and Codex TOML examples</summary>
 
-**Cursor (`.cursor/mcp.json`) / Generic MCP JSON**:
+Replace the example paths. Windows JSON accepts forward slashes.
+
 ```json
 {
   "mcpServers": {
     "gemini-app": {
       "command": "node",
-      "args": ["E:/github/gemini-app-bridge/dist/index.js", "--connect"],
-      "env": {
-        "GEMINI_DRIVER": "extension"
-      }
+      "args": ["D:/tools/gemini-app-bridge/dist/index.js", "--connect"],
+      "env": { "GEMINI_DRIVER": "extension" }
     }
   }
 }
 ```
 
-**Codex (`~/.codex/config.toml`)**:
+Codex `~/.codex/config.toml`:
+
 ```toml
 [mcp_servers.gemini-app]
 command = "node"
-args = ["/abs/path/to/gemini-app-bridge/dist/index.js", "--connect"]
+args = ["/absolute/path/to/gemini-app-bridge/dist/index.js", "--connect"]
 env = { GEMINI_DRIVER = "extension" }
 ```
 
-### 6. Everyday Usage (Just Ask in Plain Language)
+</details>
 
-No need to memorize the 19 tool names—just prompt your agent naturally:
+### 3. Check the round trip
 
-- **Second-opinion code review**: *"Use `gemini-app` with `agy-code-auditor` to audit my uncommitted diff for concurrency or security bugs."*
-- **Primary-source research**: *"Ask `gemini-app` with `agy-evidence-scout` to check breaking changes in library X and include official links."*
-- **NotebookLM spec check**: *"List my NotebookLM notebooks, mount the Architecture Spec notebook, and verify whether my new endpoint conflicts with it."*
+Ask your agent:
 
----
+> Call `gemini_status` with `{"ensureOpen":false}`. If both `diagnostics.extensionConnected` and `zeroTabReady` are true, call `gemini_ask` and ask it to reply with just “connected”. If it returns a job ID, use `gemini_poll` to collect that job.
 
-## Built-In Cloud Specialist Skills (7, Default `enabled: false`)
+A registered tool is not proof of a browser connection, and a connected extension is not proof the account can answer. Complete any sign-in or human verification in Chrome.
 
-| `gemId` (slug) | Recommended Model (Web UI Tier) | Focus |
-| --- | --- | --- |
-| `agy-memory-distiller` | `Neon` (Pro) | Deduplicates and distills workspace `MEMORY.md` / `LEARNINGS.md` |
-| `agy-evidence-scout` | `Neon` (Pro / Deeper analysis) | Primary-source research (GitHub, papers, official docs with links & conflicts) |
-| `agy-code-auditor` | `Neon` (Pro) | Independent code & security second opinion (`P0/P1/P2` + `Gate Verdict`) |
-| `agy-prose-critic` | `Neon` (Pro) | Editorial critique for AI clichés and stiffness (reports symptoms only) |
-| `agy-continuity-checker` | `Neon` (Pro) | Paired with NotebookLM (`notebookIds`) to audit large engineering specs, architecture docs, or long-form lore for contradictions |
-| `agy-local-architect` | `Neon` | Architecture analysis and draft patches |
-| `agy-log-compactor` | `Hydrogen` | Test logs and document summaries |
+### What to try next
 
----
-
-## Exposed MCP Tools (19)
-
-- **Core**: `gemini_ask`, `gemini_poll` (single `jobId` or batch `jobIds`), `gemini_sessions`, `gemini_status`, `gemini_usage`, `gemini_wait_for_ready`
-- **Native Skills, Knowledge & Automation**: `gemini_gems` (v2.12 zero-tab `/skills` CRUD & toggle via pure-JS PKZIP + CRC-32 and Scotty `agent_skills`), `gemini_list_gems`, `gemini_list_notebooks` (`notebookIds`), `gemini_tasks` (`list/get/create/update/pause/resume/confirm/delete`)
-- **History & Models**: `gemini_list_conversations`, `gemini_get_conversation`, `gemini_open_conversation`, `gemini_new_chat`, `gemini_list_models`, `gemini_select_model`
-- **DOM / Fallback**: `gemini_send_message`, `gemini_stop_generation`, `gemini_screenshot` (Playwright/CDP mode only)
-
----
-
-## Security & Privacy Matrix
-
-See [SECURITY.md](SECURITY.md) for the full threat model and disclosure policy.
-
-| Control | Guarantee (Enforced by `npm run check`) |
+| Task | Parameters for `gemini_ask` |
 | --- | --- |
-| **Minimal Extension Permissions** | Only `tabs`, `scripting`, `storage`, `alarms`. **Never requests** `cookies`, `<all_urls>`, `debugger`, `activeTab`, or `webRequest`. |
-| **Strict Host Permissions** | Scoped strictly to `gemini.google.com`, `content-push.googleapis.com`, and Google usercontent CDN hosts. |
-| **Loopback Mutual Auth** | Binds only `127.0.0.1`, validates `Host` & `chrome-extension://` `Origin`, and requires mutual HMAC-SHA256 authentication. |
-| **Zero Popups / Zero Focus Steal** | Statically enforced by `scripts/check-guardrails.mjs`. |
-| **Secret & Symlink Upload Guard** | Engine upload guards + `cli.py redact-check` block `.env*`, private keys, tokens, cookies, and symlinks. |
-| **No Anti-Bot / CAPTCHA Bypass** | Immediately halts and returns `needs_login` or `needs_human_verification`. |
+| Research a question | Set `includeSources: true` and ask for primary links. Verify the sources yourself. |
+| Follow up | Reuse a `sessionKey`. For a one-off, use `isolation: "temporary"` without a session key or conversation ID. |
+| Generate an image | Set `feature: "create_image"` and an absolute `downloadImagesDir`. Check `savedImages` when complete. |
+| Ground an answer in a notebook | Call `gemini_list_notebooks` first, then pass the selected `notebookIds`. |
+| Collect a long report | Use `wait: false` and poll by `jobId`. Use `saveToFile` for Markdown, not images. |
 
----
+The direct bridge defaults to `Neon`; choose `Hydrogen` for lighter work. Match the extension's Pro/Ultra setting to your actual subscription. Some actions run in the background, while opening an existing conversation may still need page interaction.
 
-## Development & Verification
+<details>
+<summary>All 19 direct tools and optional cloud skills</summary>
 
-```bash
-npm run check      # Minimal-permission, zero-popup, version-sync & hygiene guardrails
-npm run build      # TypeScript compile
-npm test           # Full unit + extension E2E + Playwright integration test suite (105 tests)
+| Purpose | Tools |
+| --- | --- |
+| Jobs | `gemini_ask`, `gemini_poll`, `gemini_sessions` |
+| Diagnostics | `gemini_status`, `gemini_usage`, `gemini_wait_for_ready`, `gemini_screenshot` (Playwright/CDP only) |
+| Models and resources | `gemini_list_models`, `gemini_select_model`, `gemini_list_gems`, `gemini_gems`, `gemini_list_notebooks`, `gemini_tasks` |
+| Conversations | `gemini_list_conversations`, `gemini_get_conversation`, `gemini_open_conversation`, `gemini_new_chat`, `gemini_send_message`, `gemini_stop_generation` |
+
+The [seven role templates](integrations/antigravity-plugin/gems/agy-gems.json) are optional. Preview them without writing to your account:
+
+```sh
+python integrations/antigravity-plugin/cli.py sync-gems --dry-run
 ```
 
-## Attribution & License
+Only run `npm run sync-skills` if you want to update your cloud skills. Standalone `npm run onboard` reloads the connection, checks status and attempts a cloud sync. It is not required for ordinary chat and is disabled when the pool registry exists.
 
-- Built on top of the MIT-licensed [Xhhemoing/gemini-app-mcp](https://github.com/Xhhemoing/gemini-app-mcp) engine and extended to `v2.12.0` with Gemini 4 Native `/skills` zero-tab lifecycle management, cross-platform `npm run onboard`, resilience fixes, and the Antigravity plugin suite.
-- Community & Friends: [LINUX DO](https://linux.do) — Thanks to the LINUX DO community for inspiration and discussions.
-- License: [MIT](LICENSE)
+</details>
+
+<a id="pool"></a>
+## B. Orchestrator
+
+### 1. Pair one profile first
+
+The default bridge entry is `~/.gemini/mcp-servers/gemini-app-mcp/dist/index.js`. For any other checkout, set `GEMINI_BRIDGE_DIST` in the terminal where you run these commands **and** in the process that starts the scheduler.
+
+```powershell
+# PowerShell
+$env:GEMINI_BRIDGE_DIST = (Resolve-Path ./dist/index.js).Path
+```
+
+```sh
+# macOS / Linux
+export GEMINI_BRIDGE_DIST="$PWD/dist/index.js"
+```
+
+Open `chrome://version` and use the last directory name in **Profile Path**, not the display name. Substitute an unused port and your actual profile directory:
+
+```sh
+node orchestrator/profiles.mjs setup --id work --chrome "Profile 1" --port 18823 --weight 1 --caps Neon,Hydrogen
+node orchestrator/profiles.mjs check --id work
+```
+
+Expect `installed: true` and `enabled: false`. Note the `pairingFile` path. In that profile, load [extension/](extension/) unpacked in Developer mode. **Do not use a directory containing `local-config.json`**. If you already use A, make a separate copy of the extension without that file.
+
+```sh
+node orchestrator/profiles.mjs check --id work --online
+```
+
+The first check can exit with code 1 before pairing. Choose **Import bridge.json** in the extension popup and select this profile's pairing file. Save, repeat the online check and confirm both `connected: true` and the intended account before enabling the profile:
+
+```sh
+node orchestrator/profiles.mjs enable --id work
+node orchestrator/profiles.mjs list
+```
+
+Use a different ID, port and Chrome directory for each additional profile. To stop assigning work, use `node orchestrator/profiles.mjs disable --id work`.
+
+### 2. Authorize a workspace and register the server
+
+Create or merge `~/.gemini/orchestrator/policy.json` **outside the repo**. Use an existing absolute project root. The resolved workspace must match the authorized directory, not merely a directory below it. No roots are authorized by default.
+
+```json
+{"roots": ["D:/projects/demo"], "mode": "maximize", "limit": 2}
+```
+
+Merge the following entry into your MCP client and replace both paths. Use `cli` for a generic client, `dsh` or `agy` for the respective host. Do not register the same service twice if using the optional installer below.
+
+```json
+{
+  "mcpServers": {
+    "gemini_orchestrator": {
+      "command": "node",
+      "args": ["D:/tools/gemini-app-bridge/orchestrator/mcp.mjs", "cli"],
+      "env": { "GEMINI_BRIDGE_DIST": "D:/tools/gemini-app-bridge/dist/index.js" }
+    }
+  }
+}
+```
+
+Reload the client. The MCP entry starts or reuses the local service. Visit the [dashboard](http://127.0.0.1:17421/) or call `gemini_policy` and `gemini_metrics`. Allow about 15 seconds for a health refresh. Look for an authorized root and an online profile. The 5h/7d counters are local calls, not official remaining quota.
+
+### 3. Submit, then collect
+
+Call `gemini_delegate` from your MCP client:
+
+```json
+{
+  "workspace": "D:/projects/demo",
+  "session": "demo-01",
+  "lane": "sources",
+  "key": "sqlite-01",
+  "role": "research",
+  "model": "Neon",
+  "prompt": "When did Node.js introduce node:sqlite? Link the official documentation."
+}
+```
+
+Check `tasks[0].error` first. Use `tasks[0].id` in `gemini_collect` from the same host:
+
+```json
+{
+  "id": "REPLACE_WITH_TASK_ID",
+  "workspace": "D:/projects/demo",
+  "session": "demo-01",
+  "waitMs": 55000
+}
+```
+
+- For `queued` or `running`, collect the same ID later. Read `result.summary` on completion for text-only tasks. Use `gemini_task_status` to inspect and `gemini_task_cancel` to request cancellation. Direct `gemini_poll` takes a different kind of ID.
+- For follow-ups, reuse the same workspace, session and lane but supply a **new key**. Retrying identical arguments with the same key deduplicates the request. `gemini_delegate_batch` accepts up to 20 entries in `tasks`. Separate lanes can run concurrently when multiple profiles are free. One task runs per profile; the global limit is 1–4.
+- The pool supports `Neon` and `Hydrogen`. For candidate patches, list relative input `files` and allowed output paths in `writeScope`. Available checks: `node-check`, `json-parse`, `no-conflict-markers`, `sha256`. Inspect `result.artifacts` and test locally. Candidates do **not** overwrite the workspace. [Example request](orchestrator/README.md#patch).
+
+<a id="hosts"></a>
+### Optional: DSH and AGY hooks
+
+Manual MCP use needs no hooks. The optional installer changes **both** hosts. Back up both configurations and preview with `node orchestrator/hosts/install.mjs dry-run`. If the paths match, no duplicate registration exists and you want automated dispatch, run `node orchestrator/hosts/install.mjs apply`. Restart DSH and open a new AGY session. Do not move the checkout after installation. Use `node orchestrator/hosts/install.mjs rollback` to revert the managed changes.
+
+With hooks enabled, matching user text in authorized workspaces can be sent to Gemini automatically; project files are not attached automatically. For a `[GMO]` notice, collect the existing task using its `id` and private `ticket`. Do not send a duplicate. See the [host guide](orchestrator/README.md#hosts) for optional skills and legacy migration.
+
+## Troubleshooting and tests
+
+- **Disconnected:** check the active Chrome profile, pairing file, port and absolute paths. The browser must be running. In standalone mode the popup can import the file printed by setup.
+- **Workspace disabled / queued:** check the exact authorized root, pause state, available profiles and lane binding. A desktop app may not inherit your terminal's environment. To diagnose startup, run `node orchestrator/server.mjs` only if the service is not already running.
+- **Quota or uncertain:** verify the account's availability or the original task before retrying. Pause stops new work; it cannot recall submitted content.
+- **Local data:** pairing files, prompts, job records and candidate files under `~/.gemini/orchestrator/` are private. Do not publish them. Review inputs before sending them; automated scans are not a guarantee. Respect service terms and usage limits.
+
+Browser tests need working Chrome or Playwright Chromium (`npx playwright install chromium`).
+
+```sh
+npm run check
+npm run build
+npm test
+node --test orchestrator/*.test.mjs orchestrator/hosts/tests/*.test.mjs
+```
+
+Based on [Xhhemoing/gemini-app-mcp](https://github.com/Xhhemoing/gemini-app-mcp). Distributed under the [MIT license](LICENSE). Thanks to the [LINUX DO](https://linux.do) community for the feedback and discussion.

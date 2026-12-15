@@ -1,30 +1,166 @@
-# Gemini 网页协作调度器（源码快照）
+# Gemini 网页协作调度器 · 从一个 Chrome 个人资料开始
 
-此目录与仓库根目录的 Bridge 和 Chrome 扩展配套使用。只备份程序、通用角色和静态示例，不含浏览器资料、账号、配对密钥、主机配置、任务、数据库或安装回滚副本。恢复后需要重新登录和配对。只使用单实例 Bridge 可跳过本目录。
+[中文首页](../README.zh-CN.md) · [English quick start](../README.md#pool) · [Profile 命令参考](PROFILES.md)
 
-## 从干净的检出恢复
+先用一个实例完成「配对 → 手动派单 → 取件」，再加第二个实例。**只想手动使用 MCP，做到第 4 步就够了**，不用安装 DSH 或 AGY 钩子。
 
-1. 在仓库根目录使用 Node.js 24 和 Python 3.10+（命令名为 python）。执行以下命令。最后一条使用模拟 Worker、临时目录和回环服务，不要求已登录的浏览器。
+| 组件 | 负责什么 | 默认位置 |
+| --- | --- | --- |
+| Chrome 扩展 + 每个实例的 Bridge | 使用对应浏览器个人资料里的 Gemini | 每个实例一个本机端口 |
+| 调度服务 | 保存队列、选择实例、提供看板 | [127.0.0.1:17421](http://127.0.0.1:17421/) |
+| MCP 入口 | 把客户端的工具调用转给调度服务 | `orchestrator/mcp.mjs`，stdio |
+| 可选宿主钩子 | 从匹配的用户请求创建任务、通知取件 | DSH / AGY |
 
-   ~~~sh
-   npm ci
-   npm run build
-   npm run check
-   npm test
-   node --test orchestrator/*.test.mjs orchestrator/hosts/tests/*.test.mjs
-   ~~~
+<a id="profile"></a>
+## 1. 注册第一个实例
 
-2. 默认安装位置是 `~/.gemini/mcp-servers/gemini-app-mcp`。若在其他位置检出，将 `GEMINI_BRIDGE_DIST` 设为本仓库构建出的 `dist/index.js` 绝对路径，确保启动调度器的宿主也能读到。调度器优先使用本机已安装的 AGY 脱敏 CLI，未安装时使用仓库随附版本。任一检查失败都停止派单。
-3. 在 Chrome 中加载本仓库的 `extension/`，勿将其他实例的本地配置带入。先按 [Profile 手动配对](PROFILES.md) 注册一个实例并检查连接。用 `node orchestrator/server.mjs` 启动独立服务（已由 MCP 拉起时不要重复启动），打开 [本地面板](http://127.0.0.1:17421/)。
-4. 在本机 `~/.gemini/orchestrator/policy.json` 指定允许的项目目录。以下路径需要替换为实际存在的绝对路径。不要将该文件提交到仓库。启用后匹配的用户文本可能会发往 Gemini；手动附件需另行指定并预检。
+在仓库根目录执行。需要 Node.js 24、npm、Python 3.10+（命令名 `python`）和可用的 Chrome。没有构建过就先跑 `npm ci`、`npm run build`。
 
-   ~~~json
-   {"roots":["/absolute/path/to/project"],"mode":"maximize","limit":2}
-   ~~~
+调度器默认找 `~/.gemini/mcp-servers/gemini-app-mcp/dist/index.js`。如果按首页克隆到了其他位置，先在**当前终端**设置入口。两种写法选一种：
 
-## 可选的宿主接入
+```powershell
+# PowerShell
+$env:GEMINI_BRIDGE_DIST = (Resolve-Path ./dist/index.js).Path
+```
 
-- 仅需 MCP 时，客户端用 Node 启动本目录下的 `mcp.mjs`，参数为 `dsh` 或 `agy`；脚本使用绝对路径。DSH 技能在 [integrations/dsh](../integrations/dsh/skills/gemini-app-bridge/SKILL.md)，AGY 插件在 [integrations/antigravity-plugin](../integrations/antigravity-plugin/)。跨平台入口为 `cli.py`；另存的 `cli_windows.py` 是 Windows 版运维快照，使用 PATH 查找 Node，保留原版默认安装目录约定。
-- 同时安装两个宿主的钩子前，先运行 `node orchestrator/hosts/install.mjs dry-run` 核对目标。确认宿主版本及目录结构匹配并另行备份配置后，才运行同一命令的 `apply` 模式。安装后不要移动仓库。撤销使用 `rollback`；遇到版本冲突会拒绝覆盖。
-- `hosts/direct.mjs` 是可选的旧直连迁移，仅适用于已存在对应双宿主配置且已启用 pro-1（端口 17331）的环境。若用过它，先回滚直连，再回滚安装。存在池注册表时，CLI 会拒绝单实例的 onboard、reload 等操作。
-- `live-check.mjs` 和 `pool-check.mjs` 面向真实服务，不属于离线测试。任务正文和候选文件保存在本机，不能依靠本仓库找回。
+```sh
+# macOS / Linux
+export GEMINI_BRIDGE_DIST="$PWD/dist/index.js"
+```
+
+在已登录 Gemini 的 Chrome 内打开 `chrome://version`，读取「个人资料路径」末尾的目录名，例如 `Profile 1` 或 `Default`。它不是右上角的昵称。替换下面的示例值，选一个未占用的端口：
+
+```sh
+node orchestrator/profiles.mjs setup --id work --chrome "Profile 1" --port 18823 --weight 1 --caps Neon,Hydrogen
+node orchestrator/profiles.mjs check --id work
+```
+
+首次注册只写本机注册表，不代你打开 Chrome。记下 `pairingFile` 路径；静态检查应显示 `installed: true`、`enabled: false`。已注册就用 `node orchestrator/profiles.mjs list` 查看，不重复 setup。
+
+## 2. 在对应的 Chrome 里配对
+
+1. 用 `chrome://extensions` → 开发者模式 → 加载已解压的扩展程序，选择仓库的 [extension/](../extension/)。**目录中不能带单实例的 `local-config.json`**。已跑过单实例 setup 的，另复制一份不含该文件的扩展目录，仅供池使用。不要覆盖原来的单实例配置。
+2. 执行下方在线检查，它会按需启动该实例的 Bridge。首次尚未配对，出现 `connected: false` 或退出码 1 并不意外。确认上一步显示的 `pairingFile` 已生成。
+3. 点扩展弹窗的 **Import bridge.json**，选择该实例的配对文件，核对端口并保存。不要复制密钥到聊天里。
+4. 再执行同一条在线检查。只在 `connected: true` 且人工确认登录账号正确后启用。
+
+```sh
+node orchestrator/profiles.mjs check --id work --online
+```
+
+```sh
+node orchestrator/profiles.mjs enable --id work
+node orchestrator/profiles.mjs list
+```
+
+要加第二个实例，换一个 `id`、Chrome 目录名和端口，再走上述步骤。每个实例有自己的配对与会话文件。停用用 `node orchestrator/profiles.mjs disable --id work`，不会删除历史或强制退出浏览器。
+
+<a id="policy"></a>
+## 3. 只授权要用的工作区
+
+新建本机文件 `~/.gemini/orchestrator/policy.json`，已有文件先备份再合并。把示例路径换成**实际存在的项目根目录**，Windows 可用正斜杠。不要在仓库里创建这个文件。
+
+```json
+{
+  "roots": ["D:/projects/demo"],
+  "mode": "maximize",
+  "limit": 2
+}
+```
+
+- 没有授权目录时，默认不能派单。`workspace` 解析后的真实目录必须与某个根一致，父目录授权不会自动包含所有子项目。失效路径也会影响策略加载。
+- `limit` 是全局并发数（1–4），每个实例同时只做一件事。改成 4 不会把一个实例变成四个。
+- `mode: "off"` 停止新派单，包括手动派单。面板里的「暂停派单」阻止队列启动新任务，不会撤回已经发出的内容。**只想手动派单，保持策略启用、不装钩子即可。**
+
+## 4. 接入 MCP，手动跑完一条任务
+
+将以下条目合并到客户端的 MCP 配置中。两个绝对路径都要换。通用客户端用 `cli`，DSH 用 `dsh`，AGY 用 `agy`。准备使用第 5 步安装器的，不要提前在目标宿主重复注册同名服务。
+
+```json
+{
+  "mcpServers": {
+    "gemini_orchestrator": {
+      "command": "node",
+      "args": ["D:/tools/gemini-app-bridge/orchestrator/mcp.mjs", "cli"],
+      "env": { "GEMINI_BRIDGE_DIST": "D:/tools/gemini-app-bridge/dist/index.js" }
+    }
+  }
+}
+```
+
+重载 MCP。入口会尝试拉起本地服务，已运行则复用。**真正启动服务的那个进程**要能找到 Node、`python` 和构建入口；终端里设的变量不一定能被桌面客户端继承。要看启动报错，可以在尚未启动服务时，从第 1 步的终端运行 `node orchestrator/server.mjs`。不要重复启动占用同一端口的服务。
+
+打开 [看板](http://127.0.0.1:17421/)，等待一次健康刷新（约 15 秒），或在客户端调用 `gemini_policy` 和 `gemini_metrics`，确认授权根数量和实例 `online`。看板里的 5h / 7d 是本机调用次数，不是官方配额。
+
+**先试不带文件的任务。** 在 MCP 客户端调用 `gemini_delegate`，不是把下面的 JSON 粘到终端：
+
+```json
+{
+  "workspace": "D:/projects/demo",
+  "session": "demo-01",
+  "lane": "sources",
+  "key": "sqlite-01",
+  "role": "research",
+  "model": "Neon",
+  "prompt": "查 Node.js 官方文档：node:sqlite 从哪个版本开始提供？给出原文链接。"
+}
+```
+
+检查返回的 `tasks[0]`。有 `error` 就先处理错误，有 `id` 才算入队。然后在**同一宿主**调用 `gemini_collect`，替换下面的任务 ID：
+
+```json
+{
+  "id": "REPLACE_WITH_TASK_ID",
+  "workspace": "D:/projects/demo",
+  "session": "demo-01",
+  "waitMs": 55000
+}
+```
+
+- `queued` / `running`：保留原 ID，稍后继续取。`completed`：读 `result`，纯文本任务看 `result.summary`。用 `gemini_task_status` 查状态，`gemini_task_cancel` 请求取消。
+- 同一问题重试提交时，参数和 `key` 不变可去重。追问用新 `key`，保留 `session` 与 `lane`。新会话换 `session`。批量入口 `gemini_delegate_batch` 接收 `tasks` 数组，最多 20 项，逐项检查错误。
+- 并行任务用不同 `lane`，还得有多个空闲实例。同一路会绑定实例，原实例离线时不会随意换号继续上下文。池模型支持 `Neon` 和 `Hydrogen`。指定 Gem、NotebookLM、图片、Canvas 或旧对话请另配直连。
+- `quota` / `uncertain`：先核对额度或远端是否已经执行，再从面板确认，必要时重试。不要直接发一份新的。
+
+<a id="patch"></a>
+### 可选：生成候选补丁
+
+先在本机检查要提交的文件，例如 `python integrations/antigravity-plugin/cli.py redact-check src/format.js`。确认内容可以外发后，用下面的参数替换上面的委派示例。路径相对工作区，示例文件要实际存在。
+
+```json
+{
+  "workspace": "D:/projects/demo",
+  "session": "demo-01",
+  "lane": "format",
+  "key": "format-01",
+  "role": "implementation",
+  "prompt": "给格式化函数补上空输入处理，保持导出接口不变。",
+  "files": ["src/format.js"],
+  "writeScope": ["src/format.js"],
+  "checks": ["node-check", "no-conflict-markers"]
+}
+```
+
+`files` 决定发哪些文件，`writeScope` 限定允许返回的候选路径。取件后检查 `result.artifacts` 指向的候选文件、补丁和报告；人工审阅后再应用并运行项目测试。可选预设为 `node-check`、`json-parse`、`no-conflict-markers`、`sha256`。它们不执行你的业务测试。
+
+<a id="hosts"></a>
+## 5. 可选：让 DSH 与 AGY 自动派单
+
+**这个安装器会同时修改两个宿主的本机配置。** 仅需要一个普通 MCP 入口就停在第 4 步。开启钩子后，获准工作区里匹配规则的用户文本可能自动发给 Gemini，不自动附带项目文件。不要在含敏感信息的工作区开启自动派单。
+
+1. 先备份两边配置，运行 `node orchestrator/hosts/install.mjs dry-run` 查看目标路径。预演只列目标，不等于已安装。安装器不会替你写入 `GEMINI_BRIDGE_DIST`；非默认目录要让宿主继承它，或从已设置该变量的终端先启动调度服务。
+2. 确认目录、宿主版本、已有服务和钩子无冲突后，才运行 `node orchestrator/hosts/install.mjs apply`。重启 DSH，在 AGY 新开会话。安装后不要移动仓库。附带的 [DSH 技能](../integrations/dsh/skills/gemini-app-bridge/SKILL.md) 需单独按宿主约定安装，钩子安装器不复制它。
+3. 看到 `[GMO]` 通知，用 `gemini_collect` 传通知里的 `id` 和 `ticket` 取件，不要重复委派，也不要公开 ticket。手动任务仍然用原来的工作区和会话标识。
+4. 回滚使用 `node orchestrator/hosts/install.mjs rollback`。若配置已被其他程序改动，先核对差异。回滚不会删除本机任务或配对数据。
+
+`hosts/direct.mjs` 是旧版双宿主直连迁移工具，要求已存在特定配置及端口 17331 的 `pro-1` 实例，不是通用安装步骤。只有以前应用过该迁移，才在回滚安装器前先执行 `node orchestrator/hosts/direct.mjs rollback`。
+
+## 本地数据和离线验证
+
+`~/.gemini/orchestrator/` 保存注册表、策略、各实例配对文件、SQLite 队列、任务正文、候选文件和备份。不要把整个目录交给别人。恢复源码后要重新授权、配对；Git 不包含这些数据。调度器会优先调用本机已安装的 AGY 脱敏 CLI，没有时回退到仓库随附版本。扫描失败会阻止发送，但扫描不替代人工判断。
+
+```sh
+node --test orchestrator/*.test.mjs orchestrator/hosts/tests/*.test.mjs
+```
+
+这组测试用临时目录、模拟 Worker 和本机回环服务。`live-check.mjs` 和 `pool-check.mjs` 面向真实服务，不是离线验收的一部分。
