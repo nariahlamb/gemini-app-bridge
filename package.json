@@ -18,6 +18,8 @@
   },
   "files": [
     "dist",
+    "orchestrator/worker.mjs",
+    "orchestrator/profiles.mjs",
     "extension",
     "!extension/local-config.json",
     "scripts/setup.mjs",

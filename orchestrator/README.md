@@ -155,6 +155,31 @@ node orchestrator/profiles.mjs list
 
 `hosts/direct.mjs` 是旧版双宿主直连迁移工具，要求已存在特定配置及端口 17331 的 `pro-1` 实例，不是通用安装步骤。只有以前应用过该迁移，才在回滚安装器前先执行 `node orchestrator/hosts/direct.mjs rollback`。
 
+<a id="image-pool"></a>
+## 可选：直连临时生图使用已配对的 Profile
+
+1. 确认每个实例已启用、在线，且都允许接收提示词与参考文件。把 `"imagePool": ["work", "art"]` 合并进上面的本机策略，替换为真实 ID，第一项是协调实例。升级后先等任务结束，再重启旧版桥接后台。
+2. 保留调度器，在客户端的 `mcpServers` 下增加直连入口。替换端口、仓库入口和协调实例配对文件的绝对路径。不要粘贴配对文件内容。
+
+~~~json
+{
+  "gemini_app_bridge": {
+    "command": "node",
+    "args": ["D:/tools/gemini-app-bridge/dist/index.js", "--connect"],
+    "env": {
+      "GEMINI_DRIVER": "extension",
+      "GEMINI_EXTENSION_PORT": "18823",
+      "GEMINI_BRIDGE_CONFIG_PATH": "D:/example/.gemini/orchestrator/bridge-work/bridge.json"
+    }
+  }
+}
+~~~
+
+3. 确认直连 `gemini_status` 返回 `imagePool`。用 `gemini_ask` 传 `feature: "create_image"`、`isolation: "temporary"` 和绝对路径 `downloadImagesDir`，输入和输出放在同一授权根下。指定账号、会话、Gem、NotebookLM、保留历史或内联图片仍走原实例。
+4. 用 `gemini_poll` 查同一个 `img_` 主号，`attempts` 记录每次的实例和子号。只有明确的生图额度拒绝才会自动换实例，超时或下载失败不重发。全部冷却时后台按 1、2、4、6 小时退避，最多等 48 小时。`nextCheckAt` 是下次尝试时间，不代表官方确认恢复。可用 `action: "cancel"` 取消。
+
+生图冷却保存在调度器数据目录的 `image-cooldown.json`，只存实例、子任务号和退避信息。主任务在内存中，重启后先核对输出目录。
+
 ## 本地数据和离线验证
 
 `~/.gemini/orchestrator/` 保存注册表、策略、各实例配对文件、SQLite 队列、任务正文、候选文件和备份。不要把整个目录交给别人。恢复源码后要重新授权、配对；Git 不包含这些数据。调度器会优先调用本机已安装的 AGY 脱敏 CLI，没有时回退到仓库随附版本。扫描失败会阻止发送，但扫描不替代人工判断。

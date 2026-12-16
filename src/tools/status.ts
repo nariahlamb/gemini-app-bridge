@@ -7,6 +7,8 @@ import type { JobManager } from "../core/job-manager.js";
 import type { GeminiDriver } from "../drivers/types.js";
 import { errorToolResult, formatPublicSessionSnapshot, okToolResult } from "./helpers.js";
 
+import { imagePoolFor } from "../core/image-workers.js";
+
 const STATUS_INPUT = {
   ensureOpen: z
     .boolean()
@@ -147,6 +149,7 @@ export function registerStatusTools(
           ok: ready,
           ready,
           zeroTabReady,
+          imagePool: imagePoolFor(driver, jobManager)?.status(),
           ...(activeJobId ? { activeJobId } : {}),
           ...(activeDomJobIds.length > 0 ? { activeDomJobIds } : {}),
           ...(activeFastJobIds.length > 0 ? { activeFastJobIds } : {}),

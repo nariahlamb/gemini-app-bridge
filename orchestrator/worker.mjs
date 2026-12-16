@@ -28,7 +28,7 @@ export function profilePaths(profile, root = ROOT) {
     cleanup: join(dir, 'cleanup-queue.json') };
 }
 
-function launch(profile, paths, start) {
+function launch(profile, paths, start, entry) {
   // Never inherit another instance's pairing, account, Chrome or CDP settings.
   const env = {};
   for (const key of ['PATH', 'HOME', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'SystemRoot',
@@ -40,7 +40,7 @@ function launch(profile, paths, start) {
     GEMINI_BRIDGE_CONFIG_PATH: paths.config, GEMINI_SESSIONS_PATH: paths.session,
     GEMINI_CLEANUP_QUEUE_PATH: paths.cleanup,
   });
-  return start(process.execPath, [BRIDGE, '--connect'], {
+  return start(process.execPath, [entry, '--connect'], {
     env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
   });
 }
@@ -57,11 +57,11 @@ function unpack(result) {
   return result.isError ? { ...value, ok: false } : value;
 }
 
-export function connect(profile, { start = spawn, mkdir = mkdirSync, timeout = 600_000 } = {}) {
+export function connect(profile, { start = spawn, mkdir = mkdirSync, timeout = 600_000, entry = BRIDGE } = {}) {
   const paths = profilePaths(profile);
   if (!profile.enabled) throw new Error('profile disabled');
   mkdir(paths.dir, { recursive: true, mode: 0o700 });
-  const child = launch(profile, paths, start);
+  const child = launch(profile, paths, start, entry);
   const pending = new Map();
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   let sequence = 0, stopped, ready;

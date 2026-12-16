@@ -6,6 +6,9 @@ import type { SessionStore } from "../core/session-store.js";
 import type { GeminiDriver } from "../drivers/types.js";
 import { errorToolResult, okToolResult, type McpContentBlock } from "./helpers.js";
 
+import { imagePoolFor } from "../core/image-workers.js";
+import { isPoolImage } from "../core/image-pool.js";
+
 const ASK_INPUT = {
   prompt: z.string().min(1).describe("Prompt to send."),
   feature: z
@@ -201,12 +204,13 @@ export function registerAskTools(
   jobManager: JobManager,
   sessionStore: SessionStore,
 ): void {
+  const pool = imagePoolFor(driver, jobManager);
   server.registerTool(
     "gemini_ask",
     {
       title: "Ask Gemini App",
       description:
-        "Chrome 专用能力入口，限指定 Gem、NotebookLM、生图、Canvas 或特定远端会话。通用工作请先检查 gemini_orchestrator 的通知与任务。",
+        "Chrome 专用能力入口，限指定 Gem、NotebookLM、生图、Canvas 或特定远端会话。通用工作请先检查 gemini_orchestrator 的通知与任务。临时生图下载自动调度，用 img_ 主任务号轮询，不重提。",
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -216,6 +220,7 @@ export function registerAskTools(
     },
     async (args, extra) => {
       try {
+        if (pool && isPoolImage(args)) return okToolResult(await pool.submit(args));
         const progressToken = extra?._meta?.progressToken;
         let progressStep = 0;
         const onProgress =
@@ -308,7 +313,10 @@ export function registerAskTools(
               "jobIds is only supported with action='poll'; pass a single jobId for cancel or confirm_research_plan.",
             );
           }
-          const snapshots = await jobManager.pollJobs(jobIds, { waitMs, maxResponseChars });
+          const snapshots = pool && jobIds.some(id => id.startsWith("img_"))
+            ? await Promise.all(jobIds.map(id => id.startsWith("img_") ? pool.poll(id, waitMs)
+                : jobManager.pollJob(id, {waitMs, maxResponseChars})))
+            : await jobManager.pollJobs(jobIds, { waitMs, maxResponseChars });
           const sanitizedJobs = snapshots.map((snap) => ({
             ...snap,
             ...(snap.response ? { response: { ...snap.response, inlineImages: undefined } } : {}),
@@ -322,6 +330,11 @@ export function registerAskTools(
             ),
             jobs: sanitizedJobs,
           });
+        }
+        if (pool && jobId?.startsWith("img_")) {
+          if (effectiveAction === "confirm_research_plan") return errorToolResult("Not a research job");
+          const job = await pool.poll(jobId, waitMs, effectiveAction === "cancel");
+          return okToolResult({ ok: ["running", "completed"].includes(job.status), job });
         }
         const snapshot = await jobManager.pollJob(jobId, {
           action: effectiveAction,

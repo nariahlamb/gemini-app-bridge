@@ -33,6 +33,7 @@ import {
   saveReportToFile,
   truncateMarkdown,
 } from "./artifacts.js";
+import { imageQuotaNotice } from "./image-quota.js";
 import { finalizeExtraction, renderFullReportMarkdown, stripGeminiCites } from "./markdown.js";
 import type { ManagedSessionRecord, SessionStore } from "./session-store.js";
 
@@ -2268,8 +2269,10 @@ export class JobManager {
         if (feature === "create_image" &&
             (opts.downloadImagesDir ? !job.savedImages?.length :
               !extractedImages.some(image => image.base64 && detectImageFormatFromBytes(Buffer.from(image.base64, "base64"))))) {
-          job.status = "failed";
-          job.error = "Image generation returned no usable image: " + (job.failedImages?.[0]?.reason ?? "no image data");
+          const limited = !extractedImages.length && !job.failedImages?.length && imageQuotaNotice(markdown);
+          job.status = limited ? "quota_limited" : "failed";
+          job.error = limited ? "IMAGE_QUOTA_LIMITED: " + markdown :
+            "Image generation returned no usable image: " + (job.failedImages?.[0]?.reason ?? "no image data");
           job.updatedAt = Date.now();
           return { handled: true, result: { ok: false, job: this.formatSnapshot(job) } };
         }

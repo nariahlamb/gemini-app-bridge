@@ -219,6 +219,14 @@ Manual MCP use needs no hooks. The optional installer changes **both** hosts. Ba
 
 With hooks enabled, matching user text in authorized workspaces can be sent to Gemini automatically; project files are not attached automatically. For a `[GMO]` notice, collect the existing task using its `id` and private `ticket`. Do not send a duplicate. See the [host guide](orchestrator/README.md#hosts) for optional skills and legacy migration.
 
+### Optional: temporary image downloads across profiles
+
+Off by default. Add `"imagePool": ["work", "art"]` to the local scheduler policy. List only paired profiles authorized to receive the prompt and reference files. The first coordinates the pool. Keep the orchestrator running and register a direct bridge with `node /absolute/path/to/dist/index.js --connect`, setting `GEMINI_EXTENSION_PORT` and `GEMINI_BRIDGE_CONFIG_PATH` to that profile's port and absolute pairing file path. Restart idle daemons after upgrading. Check for `imagePool` in `gemini_status`.
+
+Use temporary `create_image` with an absolute `downloadImagesDir`. All paths must share one authorized root. Eligible profiles rotate; only explicit image quota refusals trigger failover, not ambiguous responses or download errors. Pinned sessions and inline images stay direct.
+
+Use `gemini_poll` with the same `img_` parent ID. Inspect `attempts` for child IDs. While `waiting_quota`, the daemon waits up to 48 hours; `nextCheckAt` is a retry estimate, not a confirmed reset. Cooldowns survive restarts, pending jobs do not. Check existing outputs before resubmitting.
+
 ## Troubleshooting and tests
 
 - **Disconnected:** check the active Chrome profile, pairing file, port and absolute paths. The browser must be running. In standalone mode the popup can import the file printed by setup.

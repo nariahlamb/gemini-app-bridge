@@ -1317,12 +1317,13 @@ it.each(["read-async", "read-sync", "draw-sync"])("keeps image-only requests on 
   }
 });
 
-it.each(["image", "empty", "bad-bytes", "bad-inline"])("async create_image returns a pollable download without DOM replay (%s)", async kind => {
+it.each(["image", "empty", "bad-bytes", "bad-inline", "quota"])("async create_image returns a pollable download without DOM replay (%s)", async kind => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "gemini-image-"));
   const base64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
   const fastGenerate = vi.fn(async () => ({
-    text: "result", reportedModel: "Neon", temporaryActive: true, conversationId: null,
-    url: "https://gemini.google.com/app", images: kind === "empty" ? [] : [{
+    text: kind === "quota" ? "一旦您的额度重置，我就可以创建更多图片。请在“设置”中查看您的使用情况。" : "result",
+    reportedModel: "Neon", temporaryActive: true, conversationId: null,
+    url: "https://gemini.google.com/app", images: kind === "empty" || kind === "quota" ? [] : [{
       url: "https://example.invalid/result.png", mimeType: "image/png", base64: kind === "image" ? base64 : "YQ==",
     }],
   }));
@@ -1340,6 +1341,9 @@ it.each(["image", "empty", "bad-bytes", "bad-inline"])("async create_image retur
       expect(done.status).toBe("completed");
       expect(done.response?.savedImages).toHaveLength(1);
       expect((await readFile(done.response!.savedImages![0].path)).toString("base64")).toBe(base64);
+    } else if (kind === "quota") {
+      expect(done.status).toBe("quota_limited");
+      expect(done.error).toMatch(/^IMAGE_QUOTA_LIMITED:/);
     } else {
       expect(done.status).toBe("failed");
       expect(done.error).toMatch(/image/i);

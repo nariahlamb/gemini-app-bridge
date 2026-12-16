@@ -131,6 +131,12 @@ python integrations/antigravity-plugin/cli.py sync-gems --dry-run
 - 需要改代码时，明确列出 `files` 和 `writeScope`。调度器保存候选文件、补丁和检查报告，**不会直接覆盖工作区**。静态检查通过也不等于项目测试通过。
 - 调度器返回的是任务 `id`，用 `gemini_collect` 取件。别拿它去调直连的 `gemini_poll`。看到 `[GMO]` 通知先取已有任务，别重复发。
 
+### 可选：临时生图轮换
+
+默认不跨 Profile。已配对多个实例后，可在本机调度策略里添加 `"imagePool": ["work", "art"]`，替换成你授权接收提示词和参考图的实例 ID。第一项负责调度。保留调度器，同时将直连 MCP 接到第一项的端口与配对文件，见[配置与验收](orchestrator/README.md#image-pool)。
+
+用 `gemini_poll` 查询同一个 `img_` 主任务号，`attempts` 会列出各次使用的 Profile、子任务号和结果。全部冷却时，`waiting_quota` 表示后台仍在等，不用重发。
+
 ## 排错与验证
 
 | 现象 | 先检查 |
