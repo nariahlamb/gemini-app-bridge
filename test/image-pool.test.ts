@@ -78,6 +78,50 @@ it("cancels a sleeping request without making another call",async()=>{
   expect(calls).toEqual(["p1"]);
 });
 
+it("rotates after an explicit pre-submit image-feature miss", async () => {
+  const calls:string[] = [];
+  const unavailable = 'PRE_SUBMIT_FEATURE_UNAVAILABLE: Feature "create_image" control was not found on the current Gemini page.';
+  const pool = new ImagePool(async () => ({ids:["p1","p2"],busy:[],capacity:2,open:(profile:string)=>({
+    ask:async () => {calls.push(profile);if(profile === "p1") throw Error(unavailable);return snapshot("child-p2","completed",{response:{savedImages:[{path:"out/a.png"}]}})},
+    poll:async id=>snapshot(id,"completed",{response:{savedImages:[{path:"out/a.png"}]}}),close:async()=>{},
+  })}));
+  const {job}=await pool.submit({...args,wait:false});
+  const result=await pool.poll(job.jobId,1000);
+  expect(calls).toEqual(["p1","p2"]);
+  expect(result).toMatchObject({status:"completed",attempts:[
+    {profileId:"p1",status:"feature_unavailable"},{profileId:"p2",jobId:"child-p2",status:"completed"},
+  ]});
+  expect(result.error).toBeUndefined();
+  expect(pool.status().cooldowns).toEqual([]);
+});
+
+it("stops finitely when every profile lacks the feature control", async () => {
+  const calls:string[]=[];
+  const pool=new ImagePool(async()=>({ids:["p1","p2"],busy:[],capacity:2,open:(profile:string)=>({
+    ask:async()=>{calls.push(profile);throw Error('Feature "create_image" control was not found on the current Gemini page.')},
+    poll:async id=>snapshot(id,"running"),close:async()=>{},
+  })}));
+  const {job}=await pool.submit({...args,wait:false});
+  const result=await pool.poll(job.jobId,1000);
+  expect(calls).toEqual(["p1","p2"]);
+  expect(result.status).toBe("failed");
+  expect(result.error).toContain("IMAGE_FEATURE_UNAVAILABLE");
+  expect(result.error).toContain("no prompt was submitted");
+  expect(result.attempts.map(a=>a.status)).toEqual(["feature_unavailable","feature_unavailable"]);
+  expect(pool.status().cooldowns).toEqual([]);
+});
+
+it("does not retry other errors or ambiguous transport failures",async()=>{
+  const calls:string[]=[];
+  const pool=new ImagePool(async()=>({ids:["p1","p2"],busy:[],capacity:2,open:(profile:string)=>({
+    ask:async()=>{calls.push(profile);throw Error("socket disconnected")},poll:async id=>snapshot(id,"running"),close:async()=>{},
+  })}));
+  const {job}=await pool.submit({...args,wait:false});
+  const result=await pool.poll(job.jobId,1000);
+  expect(result.error).toMatch(/IMAGE_UNCERTAIN/);
+  expect(calls).toEqual(["p1"]);
+});
+
 it("does not replay on a broken transport",async()=>{
   const {pool,calls}=fixture([]);
   const {job}=await pool.submit(args);

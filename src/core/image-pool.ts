@@ -4,7 +4,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import type { AskOptions, JobSnapshot } from "./job-manager.js";
 import { imageQuotaNotice } from "./image-quota.js";
 
-type Attempt = { profileId: string; jobId?: string; status: string; retryAt?: number };
+type Attempt = { profileId: string; jobId?: string; status: string; retryAt?: number; reason?: string };
 type Cooldown = { jobId: string; retryAt: number; strikes: number };
 type PoolSnapshot = Omit<Partial<JobSnapshot>, "phase"> & {
   jobId: string; status: JobSnapshot["status"]; phase: string; attempts: Attempt[];
@@ -40,6 +40,11 @@ export function isPoolImage(a: AskOptions) {
     !a.sessionKey && !a.conversationId && !a.keepInHistory && !a.allowActiveTabReuse &&
     !a.gemId && !a.notebookIds?.length && !a.saveToFile && a.authUser === undefined &&
     (!a.isolation || a.isolation === "temporary");
+}
+
+function imageFeatureUnavailable(value: unknown) {
+  const text = value instanceof Error ? value.message : typeof value === "string" ? value : "";
+  return text.includes('Feature "create_image" control was not found on the current Gemini page.');
 }
 
 function limited(j: JobSnapshot) {
@@ -130,20 +135,23 @@ export class ImagePool {
 
   private async run(t: Task, args: AskOptions) {
     const signal = t.stop.signal, deadline = t.startedAt + 48 * hour;
+    const featureUnavailable = new Set<string>();
     while (!signal.aborted) {
       if (this.storageError) throw Error("Image cooldown storage unavailable; no further submission");
       if (Date.now() >= deadline) throw Error("Image pool wait expired after 48h");
       const pool = await this.available(args);
       if (signal.aborted) return;
       if (!pool.ids.length) throw Error("No online authorized image profile; no submission made");
+      const candidates = pool.ids.filter(id => !featureUnavailable.has(id));
+      if (!candidates.length) throw Error("IMAGE_FEATURE_UNAVAILABLE: Gemini did not expose the create_image control on any remaining profile; no prompt was submitted. Profiles: " + [...featureUnavailable].join(", "));
       const now = Date.now();
-      const ready = pool.ids.filter(id => (this.cooldown.get(id)?.retryAt ?? 0) <= now);
+      const ready = candidates.filter(id => (this.cooldown.get(id)?.retryAt ?? 0) <= now);
       const start = ready.indexOf(this.last ?? "") + 1;
       const id = this.leased.size < pool.capacity && [...ready.slice(start), ...ready.slice(0,start)]
         .find(id => !pool.busy.includes(id) && !this.leased.has(id));
       if (!id) {
         t.phase = ready.length ? "queued" : "waiting_quota";
-        t.nextCheckAt = Math.min(deadline, ready.length ? now + 5000 : Math.min(...pool.ids.map(i => this.cooldown.get(i)!.retryAt)));
+        t.nextCheckAt = Math.min(deadline, ready.length ? now + 5000 : Math.min(...candidates.map(i => this.cooldown.get(i)!.retryAt)));
         if (!ready.length) t.handoff.abort();
         await delay(t.nextCheckAt - now, signal);
         t.nextCheckAt = undefined;
@@ -157,7 +165,16 @@ export class ImagePool {
       let worker: ImageWorker | undefined;
       try {
         worker = pool.open(id);
-        let job = await worker.ask({ ...args, wait: false, isolation: "temporary" });
+        let job: JobSnapshot;
+        try {
+          job = await worker.ask({ ...args, wait: false, isolation: "temporary" });
+        } catch (error) {
+          if (!imageFeatureUnavailable(error)) throw error;
+          featureUnavailable.add(id);
+          attempt.status = "feature_unavailable";
+          attempt.reason = "pre_submit_feature_control_missing";
+          continue;
+        }
         if (!job?.jobId) throw Error("missing child jobId");
         attempt.jobId = job.jobId;
         attempt.status = "running";
@@ -168,6 +185,12 @@ export class ImagePool {
           if (job.status === "running") await delay(cancelling ? 1000 : 250);
         }
         attempt.status = job.status;
+        if (imageFeatureUnavailable(job.error)) {
+          featureUnavailable.add(id);
+          attempt.status = "feature_unavailable";
+          attempt.reason = "pre_submit_feature_control_missing";
+          continue;
+        }
         if (!limited(job)) {
           t.result = job;
           if (job.status === "completed" && job.response?.savedImages?.length && this.cooldown.delete(id)) this.save();
