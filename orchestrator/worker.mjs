@@ -8,6 +8,47 @@ export const ROOT = join(homedir(), '.gemini', 'orchestrator');
 export const BRIDGE = resolve(process.env.GEMINI_BRIDGE_DIST ||
   join(homedir(), '.gemini', 'mcp-servers', 'gemini-app-mcp', 'dist', 'index.js'));
 
+export const TOOL_TIMEOUTS = Object.freeze({
+  status: 20_000,
+  healthPing: 8_000,
+  poll: 65_000,
+  ask: 150_000,
+  listModels: 25_000,
+  default: 600_000,
+});
+
+const TOOL_LIMIT_BY_NAME = {
+  gemini_status: TOOL_TIMEOUTS.status,
+  gemini_poll: TOOL_TIMEOUTS.poll,
+  gemini_ask: TOOL_TIMEOUTS.ask,
+  gemini_list_models: TOOL_TIMEOUTS.listModels,
+};
+
+export function classifyBridgeError(err) {
+  const code = typeof err?.code === 'string' ? err.code : '';
+  const message = String(err?.message || '');
+  if (/could not establish connection|receiving end does not exist|not connected to ws:|chrome extension is not connected|extension.*not connected/i.test(message)) {
+    return { kind: 'ipc_undelivered', isConnectionError: true, retryableWakeup: true };
+  }
+  if (code === 'EXTENSION_DISCONNECTED') {
+    return { kind: 'transport_closed', isConnectionError: true, retryableWakeup: false };
+  }
+  if (code === 'TOOL_TIMEOUT' || code === 'RPC_TIMEOUT' || /timed out|bridge timeout|tool timeout|poll deadline/i.test(message)) {
+    return { kind: 'timeout', isConnectionError: false, retryableWakeup: false };
+  }
+  if (
+    code === 'EPIPE' ||
+    code === 'ERR_STREAM_DESTROYED' ||
+    /bridge stdio disconnected|worker closed|epipe|err_stream_destroyed|invalid bridge json|invalid json-rpc/i.test(message)
+  ) {
+    return { kind: 'transport_closed', isConnectionError: true, retryableWakeup: false };
+  }
+  if (/quota|429|rate\.?limit|resource\.?exhausted/i.test(message)) {
+    return { kind: 'quota', isConnectionError: false, retryableWakeup: false };
+  }
+  return { kind: 'business', isConnectionError: false, retryableWakeup: false };
+}
+
 export function validateProfile(p) {
   if (typeof p?.id !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(p.id))
     throw new TypeError('invalid profile id');
@@ -108,10 +149,20 @@ export function connect(profile, { start = spawn, mkdir = mkdirSync, timeout = 6
     else item.reject(new Error('invalid MCP result'));
   });
 
-  function request(method, params, ms) {
+  function request(method, params, ms, { killOnTimeout = true, toolName } = {}) {
     return new Promise((resolve, reject) => {
       const id = ++sequence;
-      const timer = setTimeout(() => stop(new Error('Bridge timeout: ' + method)), ms);
+      const timer = setTimeout(() => {
+        if (killOnTimeout) {
+          stop(new Error('Bridge timeout: ' + method));
+          return;
+        }
+        pending.delete(id);
+        reject(Object.assign(
+          new Error('Bridge tool timeout: ' + (toolName || method)),
+          { code: 'TOOL_TIMEOUT', isConnectionError: false },
+        ));
+      }, ms);
       pending.set(id, { resolve, reject, timer });
       try { send({ id, method, params }); }
       catch (error) { clearTimeout(timer); pending.delete(id); reject(error); }
@@ -127,13 +178,16 @@ export function connect(profile, { start = spawn, mkdir = mkdirSync, timeout = 6
     send({ method: 'notifications/initialized' });
   }
   return {
-    async call(name, args = {}) {
+    async call(name, args = {}, opts = {}) {
       if (stopped) throw stopped;
       if (typeof name !== 'string' || !name.trim() || !isObject(args)) throw new TypeError('invalid tool call');
       ready ??= initialize().catch(error => { stop(error); throw error; });
       await ready;
-      const limit = name === 'gemini_status' ? Math.min(timeout, 20_000) : timeout;
-      return unpack(await request('tools/call', { name, arguments: args }, limit));
+      const rawLimit = Number.isFinite(opts?.timeoutMs) && opts.timeoutMs > 0
+        ? opts.timeoutMs
+        : (TOOL_LIMIT_BY_NAME[name] ?? timeout);
+      const limit = Math.min(timeout, rawLimit);
+      return unpack(await request('tools/call', { name, arguments: args }, limit, { killOnTimeout: false, toolName: name }));
     },
     async close() {
       stop(new Error('worker closed'));

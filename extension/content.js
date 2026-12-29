@@ -30,12 +30,16 @@
       '[data-test-id="account-button"]',
     ],
     composer: [
+      'div[data-test-id="prompt-input"][data-lexical-editor="true"]',
+      'div[data-lexical-editor="true"][contenteditable="true"]',
       'rich-textarea div.ql-editor[contenteditable="true"]',
       'rich-textarea [contenteditable="true"]',
       'div[role="textbox"][contenteditable="true"]',
       'textarea[aria-label*="prompt" i]',
     ],
     sendButton: [
+      'button[data-test-id="send-button"]:not([disabled]):not([aria-disabled="true"])',
+      'button[data-testid="send-button"]:not([disabled]):not([aria-disabled="true"])',
       'gem-icon-button.send-button.submit button:not([disabled]):not([aria-disabled="true"])',
       'gem-icon-button.send-button:not(.stop) button:not([disabled]):not([aria-disabled="true"])',
       'button.send-button:not([disabled]):not([aria-disabled="true"])',
@@ -43,9 +47,13 @@
       'button[aria-label*="Send" i]:not([disabled]):not([aria-disabled="true"])',
       'button[aria-label*="Submit" i]:not([disabled]):not([aria-disabled="true"])',
       'button[aria-label*="发送" i]:not([disabled]):not([aria-disabled="true"])',
+      'button:has([fonticon="send"]):not([disabled]):not([aria-disabled="true"])',
+      'button:has([data-mat-icon-name="send"]):not([disabled]):not([aria-disabled="true"])',
       '.send-button-container button:not(.speech_dictation_mic_button):not([disabled]):not([aria-disabled="true"])',
     ],
     stopButton: [
+      'button[data-test-id="stop-button"]',
+      'button[data-testid="stop-button"]',
       "gem-icon-button.send-button.stop button",
       'button[aria-label*="Stop generating" i]',
       'button[aria-label*="Stop response" i]',
@@ -53,16 +61,30 @@
       'input-container button[aria-label*="Stop" i]',
       'button[aria-label*="Stop" i]:has([data-mat-icon-name="stop"])',
       "button.stop-button",
+      'button:has([fonticon="stop"])',
+      'button:has(.stop-icon)',
       '.send-button-container button:has([data-mat-icon-name="stop"])',
       'button[aria-label*="停止" i]',
     ],
-    userQuery: ["user-query", '[data-test-id="user-query"]', ".user-query-container"],
-    modelResponse: ["model-response", '[data-test-id="model-response"]', ".model-response-container"],
+    userQuery: [
+      "user-query",
+      'section[data-test-id="user-query"]',
+      '[data-test-id="user-query"]',
+      ".user-query-container",
+    ],
+    modelResponse: [
+      "model-response",
+      'section[data-test-id="model-response"]',
+      '[data-test-id="model-response"]',
+      ".model-response-container",
+    ],
     responseContent: [
       "deep-research-report .markdown",
       "deep-research-report",
       "message-content .markdown",
       "message-content",
+      '[data-model-response-turn-id] .markdown',
+      '[data-model-response-turn-id]',
       ".model-response-text",
       ".response-content",
     ],
@@ -240,6 +262,34 @@
 
   const MIC_OR_STOP_RE =
     /\b(stop|microphone|voice|dictate|live|audio|speech)\b|停止|麦克风|语音|实时/i;
+  const NON_COMPOSER_SEND_CHROME_SELECTOR = [
+    '[role="dialog"]',
+    '[role="menu"]',
+    '[role="listbox"]',
+    "nav",
+    "aside",
+    "user-query",
+    "model-response",
+    'section[data-test-id="user-query"]',
+    'section[data-test-id="model-response"]',
+    '[data-test-id="user-query"]',
+    '[data-test-id="model-response"]',
+  ].join(", ");
+  const COMPOSER_ROOT_SELECTOR =
+    '.input-area, .input-area-container, .text-input-field, form, input-container, input-area-v2, #composer-area, [data-test-id="composer"]';
+  const ICON_ELEMENT_SELECTOR =
+    "mat-icon, .mat-icon, .material-icons, .material-symbols-outlined, .material-symbols-rounded, .google-symbols, [fonticon], [data-mat-icon-name], [svgicon]";
+  const NON_SEND_ICON_NAMES = new Set([
+    "mic",
+    "graphic_eq",
+    "stop",
+    "stop_circle",
+    "add",
+    "attach_file",
+    "tune",
+    "close",
+    "menu",
+  ]);
   const QUOTA_RE =
     /reached your limit|usage limit|quota|rate limit|too many requests|upgrade to continue|try again later|已达.*上限|额度已用完|配额/i;
   const VERIFICATION_URL_RE =
@@ -1338,17 +1388,23 @@
     };
   }
 
+  function extractCleanQueryText(node) {
+    const clone = node.cloneNode(true);
+    clone
+      .querySelectorAll(".cdk-visually-hidden, .screen-reader-user-query-label")
+      .forEach((n) => n.remove());
+    return (clone.innerText || clone.textContent || "").trim();
+  }
+
   function readUserQueryText(el) {
-    const contentNode = el.querySelector("user-query-content, .query-text");
+    const contentNode = el.querySelector(
+      'div[data-testid="user-prompt-content"], div[data-testid="user-prompt-bubble"], div.query-content, user-query-content, .query-text',
+    );
     if (contentNode) {
-      const clone = contentNode.cloneNode(true);
-      clone.querySelectorAll(".cdk-visually-hidden").forEach((n) => n.remove());
-      const text = (clone.innerText || clone.textContent || "").trim();
+      const text = extractCleanQueryText(contentNode);
       if (text) return text;
     }
-    const clone = el.cloneNode(true);
-    clone.querySelectorAll(".cdk-visually-hidden").forEach((n) => n.remove());
-    return (clone.innerText || clone.textContent || "").trim();
+    return extractCleanQueryText(el);
   }
 
   async function extractRawConversation(lastNTurns, includeThoughts) {
@@ -2439,26 +2495,96 @@
     sel.addRange(range);
   }
 
+  function isLexicalEditor(el) {
+    return Boolean(
+      el &&
+        (el.getAttribute?.("data-lexical-editor") === "true" ||
+          el.closest?.('[data-lexical-editor="true"]')),
+    );
+  }
+
+  function hasNonSendIconMetadata(el) {
+    if (typeof el.querySelectorAll === "function") {
+      for (const icon of el.querySelectorAll(ICON_ELEMENT_SELECTOR)) {
+        for (const attr of ["fonticon", "data-mat-icon-name", "svgicon"]) {
+          const val = (icon.getAttribute?.(attr) || "").trim().toLowerCase();
+          if (val && NON_SEND_ICON_NAMES.has(val)) return true;
+        }
+        if (
+          icon.matches?.(
+            "mat-icon, .mat-icon, .material-icons, .material-symbols-outlined, .material-symbols-rounded, .google-symbols",
+          )
+        ) {
+          const text = (icon.textContent || "").trim().toLowerCase();
+          if (text && NON_SEND_ICON_NAMES.has(text)) return true;
+        }
+      }
+    }
+    if (
+      typeof el.querySelector === "function" &&
+      el.querySelector(
+        '.stop-icon, [data-mat-icon-name="mic"], [data-mat-icon-name="graphic_eq"], [data-mat-icon-name="stop"], [data-mat-icon-name="stop_circle"], [fonticon="mic"], [fonticon="graphic_eq"], [fonticon="stop"], [fonticon="stop_circle"], [fonticon="add"], [fonticon="attach_file"], [fonticon="tune"], [fonticon="close"], [fonticon="menu"]',
+      )
+    ) {
+      return true;
+    }
+    return false;
+  }
+
   function isCandidateSendButton(el) {
     if (!isVisible(el)) return false;
     if (el.disabled || el.getAttribute("aria-disabled") === "true") return false;
     if (el.classList.contains("speech_dictation_mic_button")) return false;
-    const aria = `${el.getAttribute("aria-label") || ""} ${el.getAttribute("mattooltip") || ""}`;
-    if (MIC_OR_STOP_RE.test(aria)) return false;
-    if (el.querySelector('[data-mat-icon-name="mic"], [data-mat-icon-name="graphic_eq"], [data-mat-icon-name="stop"]')) {
-      return false;
-    }
+    if (typeof el.closest === "function" && el.closest(NON_COMPOSER_SEND_CHROME_SELECTOR)) return false;
+    const label = [
+      el.getAttribute("aria-label"),
+      el.getAttribute("mattooltip"),
+      el.getAttribute("title"),
+      el.getAttribute("data-test-id"),
+      el.getAttribute("data-testid"),
+    ]
+      .filter(Boolean)
+      .join(" ");
+    if (MIC_OR_STOP_RE.test(label)) return false;
+    if (hasNonSendIconMetadata(el)) return false;
     return true;
   }
 
-  function findSendButton() {
-    for (const sel of SELECTORS.sendButton) {
-      const candidates = document.querySelectorAll(sel);
-      for (const c of candidates) {
-        if (isCandidateSendButton(c)) return c;
-      }
+  function findSendButtonInScope(scope) {
+    return scope ? queryFirstVisible(SELECTORS.sendButton, scope, isCandidateSendButton) : null;
+  }
+
+  function resolveComposerScope(composerEl) {
+    if (!composerEl) return null;
+    let node = composerEl.parentElement;
+    let fallbackScope = null;
+    for (
+      let depth = 0;
+      node && depth < 8 && node !== document.body && node !== document.documentElement;
+      depth++, node = node.parentElement
+    ) {
+      if (typeof node.matches === "function" && node.matches('main, [role="main"]')) break;
+      if (typeof node.matches === "function" && node.matches(NON_COMPOSER_SEND_CHROME_SELECTOR)) break;
+      const isKnownRoot = typeof node.matches === "function" && node.matches(COMPOSER_ROOT_SELECTOR);
+      const hasBtn =
+        depth < 4 &&
+        typeof node.querySelector === "function" &&
+        Boolean(node.querySelector("button") || findSendButtonInScope(node));
+      if (!isKnownRoot && !hasBtn) continue;
+      if (!fallbackScope) fallbackScope = node;
+      if (findSendButtonInScope(node)) return node;
     }
-    return null;
+    return fallbackScope;
+  }
+
+  function findSendButton() {
+    const activeComposer = queryFirstVisible(SELECTORS.composer);
+    if (activeComposer) {
+      const scope = resolveComposerScope(activeComposer);
+      const scopedBtn = findSendButtonInScope(scope);
+      if (scopedBtn) return scopedBtn;
+    }
+    return queryFirstVisible(SELECTORS.sendButton, document, isCandidateSendButton);
   }
 
   function nextUnthrottledTick() {
@@ -2549,11 +2675,29 @@
     } else {
       const isQuillEditor = () =>
         Boolean(
-          isLiveGeminiHost ||
+          isLexicalEditor(composer) ||
+            isLiveGeminiHost ||
             (typeof composer.closest === "function" && composer.closest("rich-textarea")),
         );
       const clearComposerSafe = async () => {
         if (readComposer().length === 0) return;
+        if (isLexicalEditor(composer)) {
+          placeSelectionInEditor(composer, true);
+          if (typeof document.execCommand === "function") {
+            document.execCommand("delete", false);
+          }
+          if (readComposer().length > 0 && typeof InputEvent === "function") {
+            composer.dispatchEvent(
+              new InputEvent("beforeinput", {
+                inputType: "deleteContentBackward",
+                bubbles: true,
+                cancelable: true,
+              }),
+            );
+          }
+          await nextUnthrottledTick();
+          return;
+        }
         dispatchCrossWorldEvent("__gemini_mcp_clear_composer");
         await nextUnthrottledTick();
         if (readComposer().length === 0) return;
@@ -2567,49 +2711,63 @@
         }
       };
 
-      // Clear existing text safely without destroying Quill's Parchment __blot tree
+      // Clear existing text safely without destroying Quill's Parchment __blot tree or Lexical's state
       await clearComposerSafe();
 
-      const docRoot = document.documentElement;
-      if (docRoot && typeof docRoot.setAttribute === "function" && typeof CustomEvent !== "undefined") {
-        docRoot.setAttribute("data-gemini-mcp-prompt", prompt);
-        dispatchCrossWorldEvent("__gemini_mcp_inject_prompt");
-        await nextUnthrottledTick();
-        nudgeHiddenTimeline();
-        const injectMode = docRoot.getAttribute("data-gemini-mcp-prompt-ok");
-        if (injectMode === "quill_verified" || injectMode === "quill" || injectMode === "paste_async") {
-          docRoot.removeAttribute("data-gemini-mcp-prompt-ok");
-          await waitForUi(() => composerMatchesExpected() && Boolean(findSendButton()), 3000);
-        } else {
-          docRoot.removeAttribute("data-gemini-mcp-prompt");
+      if (!isLexicalEditor(composer)) {
+        const docRoot = document.documentElement;
+        if (docRoot && typeof docRoot.setAttribute === "function" && typeof CustomEvent !== "undefined") {
+          docRoot.setAttribute("data-gemini-mcp-prompt", prompt);
+          dispatchCrossWorldEvent("__gemini_mcp_inject_prompt");
+          await nextUnthrottledTick();
+          nudgeHiddenTimeline();
+          const injectMode = docRoot.getAttribute("data-gemini-mcp-prompt-ok");
+          if (injectMode === "quill_verified" || injectMode === "quill" || injectMode === "paste_async") {
+            docRoot.removeAttribute("data-gemini-mcp-prompt-ok");
+            await waitForUi(() => composerMatchesExpected() && Boolean(findSendButton()), 3000);
+          } else {
+            docRoot.removeAttribute("data-gemini-mcp-prompt");
+          }
         }
       }
 
-      // Strategy 1: Synthetic ClipboardEvent("paste") — triggers Quill's USER text-change
-      // and Angular's ControlValueAccessor! NEVER overwrite composer.innerHTML on Quill!
+      // Strategy 1: Synthetic ClipboardEvent("paste") — triggers Quill's USER text-change /
+      // Lexical's paste handler and React/Angular state! NEVER overwrite composer.innerHTML!
+      let lexicalPasteDispatched = false;
       if (!composerMatchesExpected()) {
         await clearComposerSafe();
         let pasteHandled = dispatchPastePrompt();
-        if (!pasteHandled && isLiveGeminiHost) {
-          for (let attempt = 0; attempt < 10 && !pasteHandled && !composerMatchesExpected(); attempt++) {
-            await unthrottledSleep(140);
-            nudgeHiddenTimeline();
-            pasteHandled = dispatchPastePrompt();
+        if (isLexicalEditor(composer)) {
+          lexicalPasteDispatched = true;
+          await waitForUi(() => composerMatchesExpected() && Boolean(findSendButton()), 3000);
+        } else {
+          if (!pasteHandled && isLiveGeminiHost) {
+            for (let attempt = 0; attempt < 10 && !pasteHandled && !composerMatchesExpected(); attempt++) {
+              await unthrottledSleep(140);
+              nudgeHiddenTimeline();
+              pasteHandled = dispatchPastePrompt();
+            }
           }
-        }
-        if (pasteHandled) {
-          await waitForUi(() => composerMatchesExpected() && Boolean(findSendButton()), 6000);
+          if (pasteHandled) {
+            await waitForUi(() => composerMatchesExpected() && Boolean(findSendButton()), 6000);
+          }
         }
       }
 
-      // Strategy 2: Native execCommand("insertText") ONLY if composer is empty (never append onto partial text!)
-      if (!composerMatchesExpected() && readComposer().length === 0 && typeof document.execCommand === "function") {
+      // Strategy 2: Native execCommand("insertText") ONLY if composer is empty and not Lexical
+      if (
+        !lexicalPasteDispatched &&
+        !isLexicalEditor(composer) &&
+        !composerMatchesExpected() &&
+        readComposer().length === 0 &&
+        typeof document.execCommand === "function"
+      ) {
         placeSelectionInEditor(composer, false);
         document.execCommand("insertText", false, prompt);
       }
 
-      // Strategy 3: Paragraph-preserving DOM fallback ONLY for non-Quill test fixtures
-      if (!composerMatchesExpected() && !isQuillEditor()) {
+      // Strategy 3: Paragraph-preserving DOM fallback ONLY for non-Quill, non-Lexical test fixtures
+      if (!composerMatchesExpected() && !isQuillEditor() && !isLexicalEditor(composer)) {
         const lines = prompt.replace(/\r\n/g, "\n").split("\n");
         const fragment = document.createDocumentFragment();
         for (const line of lines) {
@@ -2648,8 +2806,8 @@
     if (isLiveGeminiHost && sendBtn) {
       await unthrottledSleep(400);
       refreshComposer();
-      const scope = composer.closest?.("input-area-v2, input-container, #composer-area");
-      sendBtn = await waitForUi(() => (scope && queryFirstVisible(SELECTORS.sendButton, scope, isCandidateSendButton)) || findSendButton(), 4000);
+      const scope = resolveComposerScope(composer);
+      sendBtn = await waitForUi(() => findSendButtonInScope(scope) || findSendButton(), 4000);
     }
     if (!sendBtn) {
       throw new Error("Send button did not become enabled/clickable.");

@@ -4,10 +4,11 @@ import {join} from 'node:path';
 import {Queue} from './queue.mjs';
 import {home,policy,execute,intake,roles} from './runtime.mjs';
 import {loadProfiles} from './profiles.mjs';
-import {connect} from './worker.mjs';
+import {connect,classifyBridgeError,TOOL_TIMEOUTS} from './worker.mjs';
 import {engineer} from './engine.mjs';
 
-export function service(dir=home,open=connect){
+export function service(dir=home,open=connect,opts={}){
+ const {wakeupRetryDelayMs=500,refreshIntervalMs=15000}=opts;
  const clients=new Map();let q,busy=false,timer,stopped=false;
  const getConfig=()=>policy(dir);
  async function refresh(){
@@ -24,11 +25,36 @@ export function service(dir=home,open=connect){
    q.profiles=list;
    await Promise.all(list.filter(p=>p.enabled).map(async p=>{
     if(q.active().some(t=>t.profileId===p.id))return;
+    const wasHealthy=q.health.get(p.id)===true;
     try{
      if(!clients.has(p.id))clients.set(p.id,{...p,worker:open(p)});
-     const status=await clients.get(p.id).worker.call('gemini_status',{ensureOpen:false});
-     q.health.set(p.id,!!(status.ok&&status.diagnostics?.extensionConnected&&status.zeroTabReady));
-    }catch{q.health.set(p.id,false);const c=clients.get(p.id);clients.delete(p.id);await c?.worker.close()}
+     const client=clients.get(p.id);
+     const probe=async()=>{
+      const s=await client.worker.call('gemini_status',{ensureOpen:false});
+      return {s,online:!!(s?.ok&&s.diagnostics?.extensionConnected&&s.zeroTabReady)};
+     };
+     let online=false,firstErr;
+     try{
+      ({online}=await probe());
+     }catch(err){
+      firstErr=err;
+     }
+     if(!online&&wasHealthy&&(!firstErr||classifyBridgeError(firstErr).retryableWakeup)){
+      if(wakeupRetryDelayMs>0)await new Promise(r=>setTimeout(r,wakeupRetryDelayMs));
+      firstErr=undefined;
+      ({online}=await probe());
+     }else if(firstErr){
+      throw firstErr;
+     }
+     q.health.set(p.id,online);
+    }catch(err){
+     q.health.set(p.id,false);
+     if(classifyBridgeError(err).isConnectionError){
+      const c=clients.get(p.id);
+      clients.delete(p.id);
+      await Promise.resolve(c?.worker.close()).catch(()=>{});
+     }
+    }
    }));
   }catch{q.health.clear();console.error('configuration unavailable, dispatch paused')}
   finally{busy=false;pump()}
@@ -42,7 +68,25 @@ export function service(dir=home,open=connect){
    if(!cfg.all&&!cfg.roots.includes(t.workspace)){q.set(t,'failed','工作区未授权');continue}
    const c=clients.get(t.profileId);
    if(!c){q.set(t,'failed','worker unavailable');continue}
-   execute(q,t,c.worker,engineer,dir).catch(()=>q.set(t,'uncertain','运行中断')).finally(()=>{if(t.status==='uncertain')q.health.set(t.profileId,false);pump()});
+   execute(q,t,c.worker,engineer,dir).catch(()=>q.set(t,'uncertain','运行中断')).finally(async()=>{
+    try{
+     if(t.status==='uncertain'){
+      const live=clients.get(t.profileId);
+      if(stopped||!live){
+       q.health.set(t.profileId,false);
+      }else{
+       try{
+        const status=await live.worker.call('gemini_status',{ensureOpen:false},{timeoutMs:TOOL_TIMEOUTS.healthPing});
+        const healthy=!!(status?.ok&&status.diagnostics?.extensionConnected&&status.zeroTabReady);
+        if(!healthy)q.health.set(t.profileId,false);
+       }catch{
+        q.health.set(t.profileId,false);
+       }
+      }
+     }
+    }catch{}
+    pump();
+   });
   }
  }
  const server=createServer(async(req,res)=>{
@@ -94,7 +138,7 @@ export function service(dir=home,open=connect){
    return reply({id:t.id,status:t.status,error:t.error,profileId:t.profileId,result:x.name==='gemini_collect'?t.result:undefined});
   }catch(e){reply({error:'invalid request or transition'},400)}
  });
- server.on('listening',()=>{mkdirSync(dir,{recursive:true});q=new Queue(join(dir,'jobs.sqlite'));refresh();timer=setInterval(refresh,15000)});
+ server.on('listening',()=>{mkdirSync(dir,{recursive:true});q=new Queue(join(dir,'jobs.sqlite'));refresh();timer=setInterval(refresh,refreshIntervalMs)});
  server.on('close',()=>{stopped=true;clearInterval(timer);for(const c of clients.values())c.worker.close();if(q&&!q.active().length)q.db.close()});
  return server;
 }

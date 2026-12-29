@@ -4,6 +4,7 @@ import {homedir} from 'node:os';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {hash,owner} from './queue.mjs';
+import {classifyBridgeError,TOOL_TIMEOUTS} from './worker.mjs';
 export const home=join(homedir(),'.gemini','orchestrator');
 export const roles={analysis:'分析问题，给出依据、反例与结论',research:'检索一手公开来源，给可核验URL及冲突证据',design:'提出独立架构、权衡与验收标准',review:'独立审查，给缺陷坐标与证据',debug:'定位根因并给最小验证步骤',test:'设计边界和回归测试',writing:'检查结构、节奏、设定一致性',logs:'提取异常、关联调用与优先级',implementation:'按工作包生成最小候选改动'};
 export function policy(dir=home){
@@ -16,8 +17,7 @@ export async function redact(prompt,dir){
  const tmp=join(dir,'scan-'+hash(prompt)+'.txt');
  writeFileSync(tmp,prompt,{flag:'wx',mode:0o600});
  try{
-  const installed=join(homedir(),'.gemini','config','plugins','gemini-app','cli.py');
-  const script=existsSync(installed)?installed:join(import.meta.dirname,'..','integrations','antigravity-plugin','cli.py');
+  const script=join(homedir(),'.gemini','config','plugins','gemini-app','cli.py');
   const {stdout}=await promisify(execFile)('python',[script,'redact-check',tmp],{windowsHide:true,timeout:30000});
   const r=JSON.parse(stdout);if(!r.ok||r.checkedFiles!==1)throw Error();
  }catch{throw Error('redact-check rejected or unavailable')}
@@ -53,7 +53,8 @@ export function intake(q,x,p){
  }}
  return {notice:''};
 }
-export async function execute(q,t,client,engine,base=home,scan=redact){
+export async function execute(q,t,client,engine,base=home,scan=redact,opts={}){
+ const {wakeupDelayMs=1500}=opts;
  const dir=join(base,'jobs',t.id);mkdirSync(dir,{recursive:true});
  const save=()=>q.save(t.id,t);
  const ask=async({prompt,sessionKey})=>{
@@ -69,15 +70,51 @@ export async function execute(q,t,client,engine,base=home,scan=redact){
    const started=Date.now(),id=hash([t.id,signature,started]);
    q.db.prepare('insert into calls values(?,?,?,?,?,?,?)').run(id,t.profileId,model,started,0,'sending',Buffer.byteLength(prompt));
    t.remote={id,signature,started};save();
-   const a=await client.call('gemini_ask',{prompt,model,sessionKey:sk,feature:'default',includeSources:t.role==='research',wait:false,timeoutMs:360000});
+   const askArgs={prompt,model,sessionKey:sk,feature:'default',includeSources:t.role==='research',wait:false,timeoutMs:360000};
+   let a;
+   for(let attempt=0;attempt<2;attempt++){
+    let err;
+    try{
+     a=await client.call('gemini_ask',askArgs);
+    }catch(e){
+     err=e;
+    }
+    const shouldRetry=attempt===0&&!t.cancelling&&!t.remote?.jobId&&(err?classifyBridgeError(err).retryableWakeup:Boolean(a?.offline));
+    if(shouldRetry){
+     if(wakeupDelayMs>0)await new Promise(r=>setTimeout(r,wakeupDelayMs));
+     if(t.cancelling){q.db.prepare('update calls set status=? where id=?').run('cancelled',id);delete t.remote;throw Error('cancelled')}
+     await client.call('gemini_status',{ensureOpen:false},{timeoutMs:TOOL_TIMEOUTS.healthPing}).catch(()=>{});
+     if(t.cancelling){q.db.prepare('update calls set status=? where id=?').run('cancelled',id);delete t.remote;throw Error('cancelled')}
+     continue;
+    }
+    if(err){
+     if(classifyBridgeError(err).retryableWakeup){
+      q.db.prepare('update calls set status=? where id=?').run('offline',id);
+      delete t.remote;
+     }
+     throw err;
+    }
+    break;
+   }
    if(a.offline){q.db.prepare('update calls set status=? where id=?').run('offline',id);delete t.remote;throw Error('offline')}
    if(a.ok===false||!a.job?.jobId)throw Error(String(a.error?.message||a.error||'no receipt'));
    t.remote.jobId=a.job.jobId;save();
   }
   const r=t.remote;
   if(!r.jobId)throw Error('no receipt');
+  let consecutivePollTimeouts=0;
   for(;;){
-   const res=await client.call('gemini_poll',{jobId:r.jobId,waitMs:45000,maxResponseChars:500000,...(t.cancelling?{action:'cancel'}:{})});
+   let res;
+   try{
+    res=await client.call('gemini_poll',{jobId:r.jobId,waitMs:45000,maxResponseChars:500000,...(t.cancelling?{action:'cancel'}:{})});
+   }catch(err){
+    if(classifyBridgeError(err).kind==='timeout'&&Date.now()-r.started<=480_000&&consecutivePollTimeouts<2&&!t.cancelling){
+     consecutivePollTimeouts++;
+     continue;
+    }
+    throw err;
+   }
+   consecutivePollTimeouts=0;
    const j=res.job;if(!j||j.jobId!==r.jobId)throw Error('receipt mismatch');
    if(['running','queued'].includes(j.status)){
     if(Date.now()-r.started>480000)throw Error('poll deadline');

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { join } from 'node:path';
-import { BRIDGE, connect, profilePaths, validateProfile } from './worker.mjs';
+import { BRIDGE, TOOL_TIMEOUTS, classifyBridgeError, connect, profilePaths, validateProfile } from './worker.mjs';
 import { runCli, PROFILE_FILE } from './profiles.mjs';
 
 const profile = { id: 'work', chrome: 'Profile 1', port: 18823, enabled: true, weight: 2, caps: ['chat'] };
@@ -142,4 +142,92 @@ test('online probe is explicit, status-only, closes and never enables the entry'
   assert.equal((await cli('check', '--id', 'work', '--online')).connected, true);
   assert.equal((await cli('list'))[0].enabled, false);
   assert.equal(closed, 1);
+});
+
+test('classifyBridgeError classifies all 5 categories and error codes', () => {
+  assert.deepEqual(
+    classifyBridgeError(new Error('Could not establish connection. Receiving end does not exist.')),
+    { kind: 'ipc_undelivered', isConnectionError: true, retryableWakeup: true },
+  );
+  assert.deepEqual(
+    classifyBridgeError(Object.assign(
+      new Error('Chrome extension is not connected to ws://127.0.0.1:18823/gemini-mcp'),
+      { code: 'EXTENSION_DISCONNECTED', isConnectionError: true },
+    )),
+    { kind: 'ipc_undelivered', isConnectionError: true, retryableWakeup: true },
+  );
+  assert.deepEqual(
+    classifyBridgeError(Object.assign(
+      new Error('Chrome extension disconnected before RPC completed.'),
+      { code: 'EXTENSION_DISCONNECTED', isConnectionError: true },
+    )),
+    { kind: 'transport_closed', isConnectionError: true, retryableWakeup: false },
+  );
+  assert.deepEqual(
+    classifyBridgeError(Object.assign(
+      new Error('Chrome extension heartbeat timed out.'),
+      { code: 'EXTENSION_DISCONNECTED', isConnectionError: true },
+    )),
+    { kind: 'transport_closed', isConnectionError: true, retryableWakeup: false },
+  );
+  assert.deepEqual(
+    classifyBridgeError(Object.assign(new Error('Bridge tool timeout: gemini_poll'), { code: 'TOOL_TIMEOUT' })),
+    { kind: 'timeout', isConnectionError: false, retryableWakeup: false },
+  );
+  assert.deepEqual(
+    classifyBridgeError(Object.assign(new Error('Extension RPC "ask" timed out after 30000ms.'), { code: 'RPC_TIMEOUT' })),
+    { kind: 'timeout', isConnectionError: false, retryableWakeup: false },
+  );
+  assert.deepEqual(
+    classifyBridgeError(new Error('Bridge stdio disconnected')),
+    { kind: 'transport_closed', isConnectionError: true, retryableWakeup: false },
+  );
+  assert.deepEqual(
+    classifyBridgeError(new Error('Resource exhausted (429 rate limit)')),
+    { kind: 'quota', isConnectionError: false, retryableWakeup: false },
+  );
+  assert.deepEqual(
+    classifyBridgeError(new Error('Invalid prompt argument')),
+    { kind: 'business', isConnectionError: false, retryableWakeup: false },
+  );
+});
+
+test('TOOL_TIMEOUTS exports expected layered defaults', () => {
+  assert.deepEqual(TOOL_TIMEOUTS, {
+    status: 20_000,
+    healthPing: 8_000,
+    poll: 65_000,
+    ask: 150_000,
+    listModels: 25_000,
+    default: 600_000,
+  });
+});
+
+test('single tools/call timeout rejects with TOOL_TIMEOUT without closing worker', async t => {
+  const { client, child, reply } = mockWorker(t, { timeout: 2000 });
+  child.on('call', ({ id, params }) => {
+    if (params.name === 'gemini_status') {
+      // Never reply on first status call to trigger per-call timeout
+      return;
+    }
+    reply(id, { structuredContent: { ok: true, recovered: true }, content: [] });
+  });
+  await assert.rejects(
+    client.call('gemini_status', { ensureOpen: false }, { timeoutMs: 30 }),
+    err => err.code === 'TOOL_TIMEOUT' && err.isConnectionError === false && /Bridge tool timeout: gemini_status/.test(err.message),
+  );
+  assert.deepEqual(await client.call('gemini_list_models', {}), { ok: true, recovered: true });
+});
+
+test('opts.timeoutMs overrides per-tool timeout without leaking into MCP arguments', async t => {
+  const { client, child, sent, reply } = mockWorker(t, { timeout: 2000 });
+  child.on('call', ({ id }) => {
+    reply(id, { structuredContent: { ok: true }, content: [] });
+  });
+  await client.call('gemini_status', { ensureOpen: false }, { timeoutMs: 500 });
+  const toolCall = sent.find(m => m.method === 'tools/call');
+  assert.deepEqual(toolCall.params, {
+    name: 'gemini_status',
+    arguments: { ensureOpen: false },
+  });
 });

@@ -447,7 +447,10 @@ export class ExtensionBridgeServer {
             this.pendingRpcs.delete(msg.id as string);
             pending.onTimeout?.();
             pending.reject(
-              new Error(`Extension RPC "${pending.method}" timed out after ${pending.idleTimeoutMs}ms idle.`),
+              Object.assign(
+                new Error(`Extension RPC "${pending.method}" timed out after ${pending.idleTimeoutMs}ms idle.`),
+                { code: "RPC_TIMEOUT", isConnectionError: false },
+              ),
             );
           }, nextWait);
         }
@@ -542,7 +545,12 @@ export class ExtensionBridgeServer {
       if (pending.generation === generation) {
         clearTimeout(pending.timer);
         this.pendingRpcs.delete(id);
-        pending.reject(new Error(reason));
+        pending.reject(
+          Object.assign(new Error(reason), {
+            code: "EXTENSION_DISCONNECTED",
+            isConnectionError: true,
+          }),
+        );
       }
     }
   }
@@ -557,9 +565,12 @@ export class ExtensionBridgeServer {
     },
   ): Promise<T> {
     if (!this.activeSocket || this.activeSocket.readyState !== WebSocket.OPEN) {
-      throw new Error(
-        `Chrome extension is not connected to ws://127.0.0.1:${this.port}${BRIDGE_PATH} (Google Chrome may be closed). ` +
-          `Ensure Google Chrome is open so the extension auto-connects silently in the background; if newly installed, load extension/ in chrome://extensions.`,
+      throw Object.assign(
+        new Error(
+          `Chrome extension is not connected to ws://127.0.0.1:${this.port}${BRIDGE_PATH} (Google Chrome may be closed). ` +
+            `Ensure Google Chrome is open so the extension auto-connects silently in the background; if newly installed, load extension/ in chrome://extensions.`,
+        ),
+        { code: "EXTENSION_DISCONNECTED", isConnectionError: true },
       );
     }
 
@@ -597,7 +608,12 @@ export class ExtensionBridgeServer {
       const timer = setTimeout(() => {
         this.pendingRpcs.delete(id);
         sendBestEffortCancel();
-        reject(new Error(`Extension RPC "${method}" timed out after ${timeoutMs}ms.`));
+        reject(
+          Object.assign(
+            new Error(`Extension RPC "${method}" timed out after ${timeoutMs}ms.`),
+            { code: "RPC_TIMEOUT", isConnectionError: false },
+          ),
+        );
       }, timeoutMs);
 
       this.pendingRpcs.set(id, {

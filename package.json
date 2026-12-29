@@ -54,6 +54,7 @@
     "smoke": "node scripts/live-test.mjs --background",
     "start": "node dist/index.js",
     "test": "vitest run",
+    "test:dom": "node scripts/dom-regression.mjs",
     "test:fast": "node scripts/check-guardrails.mjs && tsc --noEmit && vitest run test/extension-background.test.ts test/gemini4-ui.test.ts test/extractor.test.ts",
     "typecheck": "tsc --noEmit"
   },
