@@ -1277,10 +1277,15 @@ function resolveFastModelConfig(requestedModel, options = {}) {
     base === "gemini-4-hydrogen" ||
     base === "4-hydrogen" ||
     base === "4 hydrogen" ||
+    base === "helium" ||
+    base === "gemini-4-helium" ||
+    base === "4-helium" ||
+    base === "4 helium" ||
     base === "fast" ||
     base === "gemini-3.6-flash" ||
     base === "gemini-3.8-flash" ||
     base.includes("hydrogen") ||
+    base.includes("helium") ||
     base.includes("everyday help") ||
     base.includes("flash")
   ) {
@@ -3175,7 +3180,7 @@ async function fastListModels(params = {}) {
       const hay = `${label} ${displayName} ${description}`.toLowerCase();
       if (hay.includes("carbon")) FAST_MODEL_HEX.carbon = hexId;
       else if (hay.includes("neon")) FAST_MODEL_HEX.neon = hexId;
-      else if (hay.includes("hydrogen")) FAST_MODEL_HEX.hydrogen = hexId;
+      else if (hay.includes("hydrogen") || hay.includes("helium")) FAST_MODEL_HEX.hydrogen = hexId;
     }
     models.push({
       label,
@@ -4619,7 +4624,15 @@ async function fastGenerate(params = {}, emitProgress = null) {
     params.feature === "create_image"
       ? params.feature
       : "default";
-  const featureModeNum = FAST_FEATURE_MODE[feature] || 0;
+  const featureModeNum =
+    feature === "create_image" ? 0 : FAST_FEATURE_MODE[feature] || 0;
+  const effectivePrompt =
+    feature === "create_image" &&
+    !/\b(?:generate|create|draw|paint|sketch|render|illustrate|design|edit|transform|convert|restyle|make|turn|change|replace|remove|modify)\b|生成|画|绘|创作|制作|改图|图生图|转成|改为|改成|换成|变成|重绘|修图/i.test(
+      prompt,
+    )
+      ? `Generate an image: ${prompt}`
+      : prompt;
   const requiresSessionFeature = feature === "deep_research" || feature === "canvas";
   const temporary = requiresSessionFeature ? false : params.temporary !== false;
   const deferTemporaryDelete = Boolean(params.deferTemporaryDelete);
@@ -5085,14 +5098,15 @@ async function fastGenerate(params = {}, emitProgress = null) {
     };
 
     let parsed = await runStreamTurn({
-      turnPrompt: prompt,
+      turnPrompt: effectivePrompt,
       turnFollowUp: isFollowUp
         ? { wireCid: normFollowUpCid, rid: params.responseId, rcid: params.choiceId }
         : null,
       turnFiles: uploadedAttachments,
       turnFeatureMode: featureModeNum,
       allowEmptyWithPlanOrArtifact: feature === "deep_research" || feature === "canvas",
-      turnIdleTimeoutCapMs: feature === "deep_research" || mc.mode === 8 ? 180_000 : 120_000,
+      turnIdleTimeoutCapMs:
+        feature === "deep_research" || feature === "create_image" || mc.mode === 8 ? 180_000 : 120_000,
     });
 
     // Hydrate any artifact returned with an ID but deferred text

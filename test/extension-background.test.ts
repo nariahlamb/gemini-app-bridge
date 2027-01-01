@@ -3563,3 +3563,103 @@ it("v2.13 auth recovery resilience: Tier1 timeout cascades to Tier2/3, loading g
   expect(rec.source).toBe("silent_tab");
   expect(harness.createMock).toHaveBeenCalledTimes(1);
 });
+
+it("routes create_image via standard fast_rpc (no legacy inner[49]=14) and recognizes Helium alias", async () => {
+  const source = await readFile("extension/background.js", "utf8");
+  const seenStreams: Array<{ url: string; headers: Record<string, string>; body: string }> = [];
+  const makeStreamResp = (text: string, modelLabel: string) => {
+    const inner = JSON.stringify([
+      ["c_imgtest123", "r_imgtest123"],
+      null,
+      null,
+      null,
+      [["rc_imgtest123", [text], null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, [modelLabel]]],
+    ]);
+    const frame = `)]}'\n\n${JSON.stringify([["wrb.fr", null, inner]])}\n`;
+    return {
+      ok: true,
+      status: 200,
+      type: "basic",
+      headers: { get: () => "text/plain" },
+      body: {
+        getReader: () => {
+          let done = false;
+          return {
+            read: async () => {
+              if (done) return { done: true, value: undefined };
+              done = true;
+              return { done: false, value: new TextEncoder().encode(frame) };
+            },
+            cancel: async () => {},
+          };
+        },
+      },
+      text: async () => frame,
+    };
+  };
+
+  const harness = createTokenTestHarness(source, {
+    localStorageInit: { token: "0123456789abcdef".repeat(4), enabled: false, port: 17321, accountTier: "pro" },
+    fetchImpl: async (url: string, init?: { headers?: Record<string, string>; body?: string }) => {
+      if (url.endsWith("/app")) {
+        return {
+          ok: true,
+          status: 200,
+          type: "basic",
+          text: async () => `"SNlM0e":"TEST_XSRF_TOKEN_12345","cfb2h":"boq_gemini-web-uiserver_20261218.13_p0"`,
+        };
+      }
+      if (url.includes("StreamGenerate")) {
+        seenStreams.push({
+          url,
+          headers: init?.headers ?? {},
+          body: String(init?.body ?? ""),
+        });
+        return makeStreamResp("OK", seenStreams.length === 1 ? "Nano Banana 3" : "Helium");
+      }
+      if (url.includes("rpcids=otAQ7b")) {
+        const body = JSON.stringify([
+          ["wrb.fr", "otAQ7b", JSON.stringify([null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, [
+            ["1122334455667788", "Helium", "Everyday help", null, null, null, null, null, null, null, null, "Helium"],
+            ["e6fa609c3fa255c0", "Neon", "Deeper analysis", null, null, null, null, null, null, null, null, "Neon"],
+          ]])],
+        ]);
+        return { ok: true, status: 200, type: "basic", text: async () => `)]}'\n\n${body}\n` };
+      }
+      if (url.includes("rpcids=GzXR5e")) {
+        return { ok: true, status: 200, type: "basic", text: async () => `)]}'\n\n[]\n` };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+
+  // 1) Bare prompt with create_image uses remy (40), NOT legacy 14, and prefixes "Generate an image: "
+  await vm.runInContext(
+    `handleRpcMethod("fast_generate", { prompt: "A minimalist red circle", feature: "create_image", model: "Neon", temporary: true })`,
+    harness.context,
+  );
+  const firstParams = new URLSearchParams(seenStreams[0]!.body);
+  const firstInner = JSON.parse(JSON.parse(firstParams.get("f.req")!)[1]) as unknown[];
+  expect(firstInner[49]).toBe(40);
+  expect((firstInner[0] as unknown[])[0]).toBe("Generate an image: A minimalist red circle");
+  expect(seenStreams[0]!.headers["x-goog-ext-525001261-jspb"]).not.toContain("[4,33,22,5,6,8,16,19,20,38]");
+
+  // 2) Explicit verb prompt is left unmodified
+  await vm.runInContext(
+    `handleRpcMethod("fast_generate", { prompt: "Draw a tiny blue square", feature: "create_image", model: "Neon", temporary: true })`,
+    harness.context,
+  );
+  const secondParams = new URLSearchParams(seenStreams[1]!.body);
+  const secondInner = JSON.parse(JSON.parse(secondParams.get("f.req")!)[1]) as unknown[];
+  expect(secondInner[49]).toBe(40);
+  expect((secondInner[0] as unknown[])[0]).toBe("Draw a tiny blue square");
+
+  // 3) otAQ7b refreshes Helium hex ID and resolveFastModelConfig accepts Helium
+  await vm.runInContext(`handleRpcMethod("fast_list_models", { forceRefresh: true })`, harness.context);
+  await vm.runInContext(
+    `handleRpcMethod("fast_generate", { prompt: "Reply OK", model: "Helium", temporary: true })`,
+    harness.context,
+  );
+  expect(seenStreams[2]!.headers["x-goog-ext-525001261-jspb"]).toContain("1122334455667788");
+  expect(seenStreams[2]!.headers["x-goog-ext-525001261-jspb"]).toContain(",1,2,");
+});
